@@ -1,0 +1,16 @@
+# Interbank / cross-asset DvP app. Depends only on the Token Standard V2
+# interfaces, so it settles any CIP-0112 registry, not only deposit-token.
+sdk-version: 3.5.2
+name: dvp-settlement
+version: 1.0.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../vendor/splice-token-standard/splice-api-token-metadata-v1/.daml/dist/splice-api-token-metadata-v1-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-holding-v2/.daml/dist/splice-api-token-holding-v2-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-allocation-v2/.daml/dist/splice-api-token-allocation-v2-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-allocation-request-v2/.daml/dist/splice-api-token-allocation-request-v2-1.0.0.dar
+build-options:
+  - --target=2.1

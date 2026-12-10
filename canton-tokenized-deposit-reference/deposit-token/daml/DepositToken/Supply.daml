@@ -1,0 +1,159 @@
+-- | Supply cap with sharded issuance counters.
+--
+-- Pitfall avoided: a single `SupplyState` contract that every mint and burn
+-- rewrites serializes all issuance on one contract (contention, retries,
+-- head-of-line blocking). Here the cap is split into
+-- shards (pattern: config / hot state / shards):
+--
+--   SupplyControl  cold. Holds the cap and the sum of shard limits. Touched
+--                  only when shards are added or resized, or the cap moves.
+--   SupplyShard    hot, N of them. Mint and redemption touch exactly one.
+--
+-- Invariants, each enforced by the ledger:
+--   (I1) allocatedLimit <= supplyCap                      (SupplyControl ensure)
+--   (I2) allocatedLimit == sum of all shard limits        (every limit change
+--        goes through SupplyControl and asserts the delta)
+--   (I3) shard.issued <= shard.limit                      (SupplyShard_Issue)
+-- hence   total supply = sum issued <= sum limits <= supplyCap.
+--
+-- A shard's `issued` may go negative when redemptions land on a different
+-- shard than the mints; only the sum is the supply. Each shard still enforces
+-- (I3), so the bound holds.
+module DepositToken.Supply where
+
+import DA.Assert (assertDeadlineExceeded)
+import DA.List (sort)
+
+import DepositToken.Types
+import DepositToken.Util
+
+template SupplyControl
+  with
+    inst                 : InstrumentInfo
+    supplyCap            : Decimal
+      -- ^ Tracks the deposit liability earmarked as backing (segregated
+      -- collateral account), set by the governing keys.
+    collateralAccountRef : Text
+    shardCount           : Int
+    allocatedLimit       : Decimal
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure supplyCap > 0.0
+      && shardCount >= 0
+      && allocatedLimit >= 0.0
+      && allocatedLimit <= supplyCap          -- (I1)
+      && collateralAccountRef /= ""
+
+    choice SupplyControl_AddShard : (ContractId SupplyControl, ContractId SupplyShard)
+      with
+        limit : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "shard limit must be positive" (limit > 0.0)
+        shardCid <- create SupplyShard with inst; shardId = shardCount; limit; issued = 0.0
+        controlCid <- create this with
+          shardCount = shardCount + 1
+          allocatedLimit = allocatedLimit + limit
+        pure (controlCid, shardCid)
+
+    -- | Move headroom between shards or shrink them. Shrinking below the
+    -- shard's `issued` is allowed: it blocks further issuance on that shard
+    -- but never blocks redemption.
+    choice SupplyControl_ResizeShard : (ContractId SupplyControl, ContractId SupplyShard)
+      with
+        shardCid : ContractId SupplyShard
+        newLimit : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        shard <- fetch shardCid
+        require "shard belongs to another instrument" (sameInstrument shard.inst inst)
+        require "shard limit must not be negative" (newLimit >= 0.0)
+        archive shardCid
+        let newAllocated = allocatedLimit + (newLimit - shard.limit)
+        -- (I2) delta conservation: the aggregate moves by exactly the shard delta.
+        require "allocated-limit delta must equal shard-limit delta"
+          (newAllocated - allocatedLimit == newLimit - shard.limit)
+        newShard <- create shard with limit = newLimit
+        controlCid <- create this with allocatedLimit = newAllocated  -- (I1) via ensure
+        pure (controlCid, newShard)
+
+    -- | Raising needs no shard change. Lowering below the allocated limit is
+    -- refused by (I1): shrink shards first, which is how issuance is stopped
+    -- without ever blocking redemptions.
+    choice SupplyControl_SetCap : ContractId SupplyControl
+      with
+        newCap : Decimal
+      controller inst.admin, inst.riskControl
+      do create this with supplyCap = newCap
+
+    -- | Proof of reserves for the supervisors. Proves completeness: the shard
+    -- ids presented must be exactly 0 .. shardCount-1, each once.
+    nonconsuming choice SupplyControl_Attest : ContractId SupplyAttestation
+      with
+        shardCids         : [ContractId SupplyShard]
+        asOf              : Time
+        collateralBalance : Decimal
+          -- ^ Balance of the segregated collateral account in core banking.
+        reportRef         : Text
+      controller inst.admin, inst.riskControl
+      do
+        shards <- forA shardCids fetch
+        require "a shard belongs to another instrument" (all (\s -> sameInstrument s.inst inst) shards)
+        require "shard set must be exactly 0..shardCount-1"
+          (sort (map (.shardId) shards) == [0 .. shardCount - 1])
+        assertDeadlineExceeded "asOf must not be in the future" asOf
+        let total = sumDecimal (map (.issued) shards)
+        require "total supply cannot be negative" (total >= 0.0)
+        create SupplyAttestation with
+          inst; asOf; reportRef; collateralBalance; supplyCap
+          totalSupply = total
+          fullyBacked = total <= collateralBalance
+
+template SupplyShard
+  with
+    inst    : InstrumentInfo
+    shardId : Int
+    limit   : Decimal
+    issued  : Decimal
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure shardId >= 0 && limit >= 0.0
+
+    choice SupplyShard_Issue : ContractId SupplyShard
+      with
+        amount : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "issue amount must be positive" (amount > 0.0)
+        let newIssued = issued + amount
+        require ("shard " <> show shardId <> " limit exceeded: " <> show newIssued <> " > " <> show limit)
+          (newIssued <= limit)  -- (I3)
+        create this with issued = newIssued
+
+    choice SupplyShard_Retire : ContractId SupplyShard
+      with
+        amount : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "retire amount must be positive" (amount > 0.0)
+        create this with issued = issued - amount
+
+-- | Immutable proof-of-backing record for the supervisors.
+template SupplyAttestation
+  with
+    inst              : InstrumentInfo
+    asOf              : Time
+    totalSupply       : Decimal
+    supplyCap         : Decimal
+    collateralBalance : Decimal
+    fullyBacked       : Bool
+    reportRef         : Text
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+
+    choice SupplyAttestation_Archive : ()
+      controller inst.admin, inst.riskControl
+      do pure ()

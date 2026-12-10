@@ -1,0 +1,137 @@
+-- | Shared types and well-known keys of the deposit-token registry.
+--
+-- Nothing in this module touches the ledger; it is safe to import anywhere.
+--
+-- CUSTOMIZE: `keyPrefix` namespaces every choice-context and metadata key
+-- this registry reads or writes. Set it to a DNS name your institution
+-- controls (Token Standard convention), e.g. "registry.mybank.com/".
+-- `scripts/rename.sh` does this for you.
+module DepositToken.Types where
+
+-- | Identity of one deposit-token instrument and the parties that govern it.
+--
+-- Carried by every contract that holds or moves value, so that each contract
+-- is self-describing for its stakeholders and its signatories are derivable
+-- from its own payload.
+data InstrumentInfo = InstrumentInfo with
+    admin       : Party
+      -- ^ Issuing bank. Token Standard "instrument admin" / registry party.
+    riskControl : Party
+      -- ^ Independent co-signer (risk management / second line). Co-signs every
+      -- contract that carries value, so the issuer key alone can never create
+      -- money. Must be hosted on a node, or held as an external-party key, that
+      -- the issuer's operators do not control.
+    id          : Text
+      -- ^ Instrument id unique per admin, e.g. "USD-TD". Max 255 chars.
+    decimals    : Int
+      -- ^ Smallest unit: 2 for most currencies (cents), 0 for currencies
+      -- quoted in whole units. At most 10
+      -- (Daml `Decimal` is `Numeric 10`).
+    supervisors : [Party]
+      -- ^ Regulators / auditors. Observers of every holding, instruction,
+      -- allocation and receipt, so their participant receives the full
+      -- movement history through the update stream.
+  deriving (Eq, Show)
+
+-- | Two instrument infos refer to the same instrument. Supervisors are
+-- deliberately excluded: they can change over time and older contracts keep
+-- the list they were created with.
+sameInstrument : InstrumentInfo -> InstrumentInfo -> Bool
+sameInstrument a b = a.admin == b.admin && a.riskControl == b.riskControl && a.id == b.id
+
+-- | Lifecycle of a customer / branch account agreement.
+data AccountStatus
+  = AS_Active     -- ^ may send and receive
+  | AS_Frozen     -- ^ compliance freeze: no movement in or out
+  | AS_Suspended  -- ^ KYC/AML review: no movement in or out
+  | AS_Closed     -- ^ terminal: no movement in or out; cannot be reopened
+  deriving (Eq, Show)
+
+-- | What a pending transfer instruction is for.
+data InstructionKind
+  = IK_TransferToHolder  -- ^ receiver has not opted into auto-accept
+  | IK_Redemption        -- ^ transfer to the burn account = cash-out request
+  deriving (Eq, Show)
+
+-- | State of a pending transfer instruction.
+data InstructionStatus
+  = IS_Pending    -- ^ sender may still withdraw
+  | IS_Earmarked  -- ^ redemption only: bank committed to pay out; no withdraw
+  deriving (Eq, Show)
+
+-- | What a settlement receipt evidences.
+data ReceiptKind
+  = RK_Mint        -- ^ deposit debited in core banking, tokens issued
+  | RK_Redemption  -- ^ tokens burned, deposit credited in core banking
+  deriving (Eq, Show)
+
+-- Key namespace ---------------------------------------------------------
+
+-- | Namespace of every context and metadata key of this registry.
+keyPrefix : Text
+keyPrefix = "registry.example.com/"
+
+-- Choice-context keys ----------------------------------------------------
+--
+-- Token Standard wallets get these from the registry's off-ledger
+-- "choice context" endpoint, together with the matching disclosed contracts.
+
+ctxInstrumentState : Text
+ctxInstrumentState = keyPrefix <> "instrument-state"
+
+ctxSenderAccount : Text
+ctxSenderAccount = keyPrefix <> "sender-account"
+
+ctxReceiverAccount : Text
+ctxReceiverAccount = keyPrefix <> "receiver-account"
+
+ctxSupplyShard : Text
+ctxSupplyShard = keyPrefix <> "supply-shard"
+
+-- | Context key of the account agreement of `owner`'s account `accountId`,
+-- used when one choice touches several accounts (batch settlement).
+ctxAccountOf : Party -> Text -> Text
+ctxAccountOf owner accountId = keyPrefix <> "account/" <> partyToText owner <> "/" <> accountId
+
+-- Metadata keys -----------------------------------------------------------
+
+-- | Core-banking reference proving the fiat leg (required to complete a
+-- redemption and to earmark it).
+metaCoreBankingRef : Text
+metaCoreBankingRef = keyPrefix <> "core-banking-ref"
+
+-- | Platform instruction / intent id, set by the bank's orchestrator on
+-- transfers it originates; used as the receipt's idempotency key.
+metaInstructionId : Text
+metaInstructionId = keyPrefix <> "instruction-id"
+
+metaInstructionStatus : Text
+metaInstructionStatus = keyPrefix <> "instruction-status"
+
+metaReason : Text
+metaReason = keyPrefix <> "reason"
+
+-- | Custom transfer-instruction action (`TIA_Custom`) by which the bank
+-- earmarks a redemption it has started paying out.
+actionEarmark : Text
+actionEarmark = keyPrefix <> "earmark"
+
+-- | Account id of the special burn account. A Token Standard transfer to
+-- `Account { owner = None, provider = Some admin, id = burnAccountId }` is a
+-- redemption request.
+burnAccountId : Text
+burnAccountId = "burn"
+
+-- | Lock context strings shown by wallets. Visible to every stakeholder of
+-- the holding, so they never contain customer data.
+lockContextTransfer : Text
+lockContextTransfer = "pending transfer"
+
+lockContextRedemption : Text
+lockContextRedemption = "pending redemption"
+
+lockContextAllocation : Text -> Text
+lockContextAllocation settlementId = "allocation for settlement " <> settlementId
+
+lockContextLegalHold : Text -> Text
+lockContextLegalHold holdRef = "legal hold " <> holdRef

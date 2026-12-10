@@ -1,0 +1,180 @@
+-- | A registry-agnostic delivery-versus-payment app.
+--
+-- Depends only on the Token Standard V2 interfaces, never on the
+-- deposit-token templates: the same app settles one bank's deposit token
+-- against another bank's (interbank transfer through a clearing executor), a
+-- deposit token against a tokenized bond, or against Canton Coin. Each leg's instrument admin settles
+-- its own legs with `SettlementFactory_SettleBatch`; the executor runs all of
+-- them in one Canton transaction, so either every leg moves or none does.
+--
+--   executor  creates DvpTrade                      (the agreed legs)
+--   executor  DvpTrade_RequestAllocations  ->  one DvpAllocationRequest per
+--                                              authorizer account (wallet inbox)
+--   holders   AllocationFactory_Allocate on their registry (+ accept request)
+--   executor  DvpTrade_Settle  ->  SettleBatch on every registry, atomically
+module Dvp.Trade where
+
+import DA.Assert (assertWithinDeadline)
+import DA.List (dedup, sort)
+import DA.Map qualified as Map
+import DA.Optional (mapOptional)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.AllocationV2 qualified as AL
+import Splice.Api.Token.AllocationRequestV2 qualified as AR
+
+-- | A transfer leg together with the admin of its instrument (the V2
+-- `TransferLeg` names the instrument by id only).
+data DvpLeg = DvpLeg with
+    admin : Party
+    leg   : AL.TransferLeg
+  deriving (Eq, Show)
+
+-- | The executor's settlement of the legs of one instrument admin.
+data DvpBatch = DvpBatch with
+    admin       : Party
+    factoryCid  : ContractId AL.SettlementFactory
+      -- ^ Disclosed by that admin's registry API.
+    allocations : [AL.FinalizedAllocation]
+    extraArgs   : ExtraArgs
+      -- ^ Choice context from that admin's registry API.
+  deriving (Eq, Show)
+
+template DvpTrade
+  with
+    executor     : Party
+    settlement   : AL.SettlementInfo
+    legs         : [DvpLeg]
+    settleBefore : Time
+  where
+    signatory executor
+    observer  tradeParticipants legs
+    ensure settlement.executors == [executor]
+      && settlement.id /= ""
+      && not (null legs)
+      && length (dedup (map (\l -> l.leg.transferLegId) legs)) == length legs
+      && all (\l -> l.leg.amount > 0.0 && l.leg.sender /= l.leg.receiver) legs
+
+    -- | Ask every authorizer account for its allocations (one request each).
+    nonconsuming choice DvpTrade_RequestAllocations : [ContractId DvpAllocationRequest]
+      with
+        requestedAt : Time
+      controller executor
+      do
+        forA (tradeAccounts legs) $ \acct -> do
+          authorizer <- case acct.owner of
+            Some p -> pure p
+            None -> abort "legs must be between owned accounts"
+          create DvpAllocationRequest with
+            executor; settlement; authorizer; requestedAt
+            allocations = allocationSpecsFor settleBefore legs acct
+            settleAt = None
+
+    -- | Settle all legs of all instruments in one transaction.
+    choice DvpTrade_Settle : [AL.SettlementFactory_SettleBatchResult]
+      with
+        batches : [DvpBatch]
+      controller executor
+      do
+        assertWithinDeadline "settleBefore" settleBefore
+        let admins = dedup (sort (map (.admin) legs))
+        assertMsg "exactly one batch per instrument admin"
+          (sort (map (.admin) batches) == admins)
+        forA batches $ \b -> do
+          v <- exercise b.factoryCid AL.SettlementFactory_PublicFetch with actors = [executor]
+          assertMsg "settlement factory belongs to another admin" (v.admin == b.admin)
+          exercise b.factoryCid AL.SettlementFactory_SettleBatch with
+            settlement
+            transferLegs = [l.leg | l <- legs, l.admin == b.admin]
+            allocations = b.allocations
+            actors = [executor]
+            extraArgs = b.extraArgs
+
+    -- | Call the trade off. Allocations are then cancelled by the executor
+    -- (`Allocation_Cancel`) or withdrawn by their owners after the deadline.
+    choice DvpTrade_Cancel : ()
+      with
+        reason : Text
+      controller executor
+      do pure ()
+
+-- | Wallet-facing request (Token Standard V2 `AllocationRequest`): shows the
+-- authorizer which allocations to create for the trade.
+template DvpAllocationRequest
+  with
+    executor    : Party
+    settlement  : AL.SettlementInfo
+    authorizer  : Party
+    allocations : [AL.AllocationSpecification]
+    requestedAt : Time
+    settleAt    : Optional Time
+  where
+    signatory executor
+    observer  authorizer
+
+    interface instance AR.AllocationRequest for DvpAllocationRequest where
+      view = AR.AllocationRequestView with
+        originalRequestCid = None
+        settlement
+        allocations
+        requestedAt
+        settleAt
+        availableActions = Map.fromList
+          [ (AR.ARA_Accept, [[authorizer]])
+          , (AR.ARA_Reject, [[authorizer]])
+          ]
+        meta = emptyMetadata
+
+      allocationRequest_acceptImpl self arg = do
+        assertMsg "only the authorizer can accept" (arg.actors == [authorizer])
+        archive (fromInterfaceContractId @DvpAllocationRequest self)
+        pure AR.AllocationRequest_AcceptResult with meta = emptyMetadata
+
+      allocationRequest_rejectImpl self arg = do
+        assertMsg "only the authorizer can reject" (arg.actors == [authorizer])
+        archive (fromInterfaceContractId @DvpAllocationRequest self)
+        pure AR.AllocationRequest_RejectResult with meta = emptyMetadata
+
+      allocationRequest_withdrawImpl self arg = do
+        assertMsg "only the executor can withdraw" (arg.actors == [executor])
+        archive (fromInterfaceContractId @DvpAllocationRequest self)
+        pure AR.AllocationRequest_WithdrawResult with meta = emptyMetadata
+
+      allocationRequest_acceptExtraObservers _arg = []
+      allocationRequest_rejectExtraObservers _arg = []
+      allocationRequest_withdrawExtraObservers _arg = []
+
+-- Pure helpers --------------------------------------------------------------
+
+tradeAccounts : [DvpLeg] -> [H.Account]
+tradeAccounts legs = dedup (sort (concatMap (\l -> [l.leg.sender, l.leg.receiver]) legs))
+
+tradeParticipants : [DvpLeg] -> [Party]
+tradeParticipants legs = dedup (sort (mapOptional (.owner) (tradeAccounts legs)))
+
+-- | The allocations `acct` must create: one per instrument admin it trades,
+-- carrying its sides of that admin's legs verbatim.
+allocationSpecsFor : Time -> [DvpLeg] -> H.Account -> [AL.AllocationSpecification]
+allocationSpecsFor deadline legs acct =
+  [ AL.AllocationSpecification with
+      admin
+      authorizer = acct
+      transferLegSides = sidesOf admin
+      settlementDeadline = Some deadline
+      nextIterationFunding = None
+      committed = True
+      meta = emptyMetadata
+  | admin <- dedup (sort [l.admin | l <- legs, involves l])
+  ]
+  where
+    involves l = l.leg.sender == acct || l.leg.receiver == acct
+    sidesOf admin =
+      [ AL.TransferLegSide with
+          transferLegId = l.leg.transferLegId
+          side = if l.leg.sender == acct then AL.SenderSide else AL.ReceiverSide
+          otherside = if l.leg.sender == acct then l.leg.receiver else l.leg.sender
+          amount = l.leg.amount
+          instrumentId = l.leg.instrumentId
+          meta = l.leg.meta
+      | l <- legs, l.admin == admin, involves l ]

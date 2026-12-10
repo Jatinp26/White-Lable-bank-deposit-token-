@@ -1,0 +1,124 @@
+-- | The deposit-token UTXO and the only functions that create or consume it.
+module DepositToken.Holding
+  ( DepositHolding(..)
+  , mkHolding
+  , mkLock
+  , isLockedBy
+  , consumeUnlocked
+  , consumeLocked
+  , mkChange
+  , toHoldingCids
+  ) where
+
+import DA.Optional (isNone)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+
+import DepositToken.Types
+import DepositToken.Util
+
+-- | A claim of `owner` on the issuing bank for `amount` of the instrument.
+--
+-- Signed by issuer, risk control and owner:
+--   * the bank cannot erase or move a customer's claim without the customer
+--     (only through the account agreement the customer signed);
+--   * the customer cannot erase the bank's liability record;
+--   * neither the issuer key nor a compromised participant user can create a
+--     holding without risk control.
+--
+-- The template has no choices. Holdings move only through the registry
+-- (`TokenRegistry` factories), the account agreement, pending instructions and
+-- allocations, which keeps the attack surface to a handful of audited paths.
+template DepositHolding
+  with
+    inst      : InstrumentInfo
+    owner     : Party
+    accountId : Text
+    amount    : Decimal
+    lock      : Optional H.Lock
+  where
+    signatory inst.admin, inst.riskControl, owner
+    observer  inst.supervisors, optional [] (.holders) lock
+    ensure amount > 0.0
+      && owner /= inst.admin
+      && owner /= inst.riskControl
+      && accountId /= ""
+      && optional True (\l -> not (null l.holders) && allDistinct l.holders) lock
+
+    interface instance H.Holding for DepositHolding where
+      view = H.HoldingView with
+        account = H.Account with
+          owner = Some owner
+          provider = None
+          id = accountId
+        instrumentId = H.InstrumentId with
+          admin = inst.admin
+          id = inst.id
+        amount
+        lock
+        meta = emptyMetadata
+
+mkHolding : InstrumentInfo -> Party -> Text -> Decimal -> Optional H.Lock -> Update (ContractId DepositHolding)
+mkHolding inst owner accountId amount lock = do
+  require ("amount must be a positive multiple of 10^-" <> show inst.decimals) (validAmount inst.decimals amount)
+  create DepositHolding with inst; owner; accountId; amount; lock
+
+mkLock : [Party] -> Optional Time -> Text -> H.Lock
+mkLock holders expiresAt context = H.Lock with
+  holders
+  expiresAt
+  expiresAfter = None
+  context = Some context
+
+isLockedBy : [Party] -> DepositHolding -> Bool
+isLockedBy holders h = case h.lock of
+  Some l -> sameParties l.holders holders
+  None -> False
+
+-- | Archive the given unlocked holdings of `owner` in `accountId` and return
+-- their total.
+--
+-- Inputs arrive as Token Standard `ContractId Holding`; fetching them as
+-- `DepositHolding` rejects holdings of any other template, so a foreign
+-- implementation of the Holding interface can never be spent here.
+-- A duplicated id fails on its second fetch, so nothing is counted twice.
+-- Locked holdings, including ones with an expired lock, are refused: they are
+-- released by the instruction or allocation that locked them.
+consumeUnlocked : InstrumentInfo -> Party -> Text -> [ContractId H.Holding] -> Update Decimal
+consumeUnlocked inst owner accountId cids = do
+  require "at least one input holding is required" (not (null cids))
+  require "input holdings must be distinct" (allDistinct cids)
+  amounts <- forA cids $ \icid -> do
+    let cid = fromInterfaceContractId @DepositHolding icid
+    h <- fetch cid
+    require "input holding is of another instrument" (sameInstrument h.inst inst)
+    require "input holding is owned by another party" (h.owner == owner)
+    require "input holding is in another account" (h.accountId == accountId)
+    require "input holding is locked" (isNone h.lock)
+    archive cid
+    pure h.amount
+  pure (sumDecimal amounts)
+
+-- | Archive a holding that must be locked by exactly `holders`; return it.
+consumeLocked : InstrumentInfo -> [Party] -> ContractId DepositHolding -> Update DepositHolding
+consumeLocked inst holders cid = do
+  h <- fetch cid
+  require "locked holding is of another instrument" (sameInstrument h.inst inst)
+  require "holding is not locked by the expected parties" (isLockedBy holders h)
+  archive cid
+  pure h
+
+-- | Return `total - spent` to the owner as one unlocked holding.
+mkChange : InstrumentInfo -> Party -> Text -> Decimal -> Decimal -> Update [ContractId H.Holding]
+mkChange inst owner accountId total spent = do
+  require ("insufficient funds: inputs " <> show total <> " < required " <> show spent) (total >= spent)
+  let change = total - spent
+  if change > 0.0
+    then do
+      cid <- mkHolding inst owner accountId change None
+      pure [toInterfaceContractId cid]
+    else pure []
+
+toHoldingCids : [ContractId DepositHolding] -> [ContractId H.Holding]
+toHoldingCids = map toInterfaceContractId

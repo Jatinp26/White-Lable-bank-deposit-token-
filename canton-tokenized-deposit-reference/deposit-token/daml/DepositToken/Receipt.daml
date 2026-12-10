@@ -1,0 +1,37 @@
+-- | Evidence that a mint or redemption was settled against core banking.
+--
+-- Pitfall avoided: receipts / audit-event contracts that are never archived
+-- grow the active contract set forever (and any service scanning it becomes
+-- O(history)). Receipts here do not live forever in the active contract set: after `retainUntil` the issuer archives
+-- them (batch housekeeping). The history stays on the supervisors' and the
+-- issuer's participants (update stream / PQS), which is where audit queries
+-- belong; the ACS only has to answer "is this instruction recently settled?".
+--
+-- Plain holder-to-holder transfers need no receipt: the holding archive/create
+-- events, which the supervisors observe, are the record.
+module DepositToken.Receipt where
+
+import DA.Assert (assertDeadlineExceeded)
+
+import DepositToken.Types
+
+template SettlementReceipt
+  with
+    inst           : InstrumentInfo
+    kind           : ReceiptKind
+    instructionId  : Text
+      -- ^ Platform instruction / intent id (idempotency key of the bank's
+      -- orchestrator).
+    owner          : Party
+    accountId      : Text
+    amount         : Decimal
+    coreBankingRef : Text
+    retainUntil    : Time
+  where
+    signatory inst.admin, inst.riskControl
+    observer  owner, inst.supervisors
+    ensure instructionId /= "" && coreBankingRef /= "" && amount > 0.0
+
+    choice SettlementReceipt_Expire : ()
+      controller inst.admin
+      do assertDeadlineExceeded "retainUntil" retainUntil

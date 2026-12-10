@@ -1,0 +1,211 @@
+-- | Pending transfers (Token Standard V2 `TransferInstruction`).
+--
+-- Two kinds:
+--
+--   IK_TransferToHolder  the receiver has not opted into auto-accept, so the
+--                        funds wait, locked, for the receiver to accept or
+--                        reject (or the sender to withdraw).
+--
+--   IK_Redemption        a transfer to the burn account: a cash-out request.
+--                        Pitfall avoided: a burn/debit choice the owner can
+--                        exercise alone breaks the "supply = deposit
+--                        liability" invariant (tokens vanish, the bank still
+--                        owes the deposit). Redemption is instead:
+--
+--     sender  --Transfer to burn account-->  Pending   (funds locked)
+--     bank    --Earmark(coreRef)--------->  Earmarked  (sender can no longer
+--                                                       withdraw; bank pays out)
+--     bank    --Accept(coreRef)---------->  burned, supply retired, receipt
+--     bank    --Reject------------------->  funds returned (payout failed)
+--
+-- The two-phase earmark is what makes the cross-system step safe: once the
+-- bank starts the fiat payout, the tokens can only be burned or returned by
+-- the bank, never pulled back by the sender.
+module DepositToken.TransferInstruction where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Map qualified as Map
+import DA.Optional (fromOptional, isNone, optionalToList)
+import DA.Time (addRelTime)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import DepositToken.Types
+import DepositToken.Util
+import DepositToken.Config
+import DepositToken.Holding
+import DepositToken.Account
+import DepositToken.Supply
+import DepositToken.Receipt
+
+template DepositTransferInstruction
+  with
+    inst              : InstrumentInfo
+    kind              : InstructionKind
+    status            : InstructionStatus
+    transfer          : TI.Transfer
+      -- ^ The transfer as instructed (its `inputHoldingCids` are archived).
+    sender            : Party
+    senderAccountId   : Text
+    receiver          : Optional Party
+      -- ^ None for redemptions.
+    receiverAccountId : Text
+    lockedHoldingCid  : ContractId DepositHolding
+      -- ^ The funds, locked by the admin until the instruction resolves.
+    coreBankingRef    : Text
+      -- ^ Set when a redemption is earmarked; "" otherwise.
+    originalCid       : Optional (ContractId TI.TransferInstruction)
+  where
+    signatory inst.admin, inst.riskControl, sender
+    observer  optionalToList receiver, inst.supervisors
+    ensure transfer.amount > 0.0
+      && (kind == IK_Redemption) == isNone receiver
+      && (status == IS_Earmarked) == (coreBankingRef /= "")
+      && (status == IS_Pending || kind == IK_Redemption)
+
+    interface instance TI.TransferInstruction for DepositTransferInstruction where
+      view = TI.TransferInstructionView with
+        originalInstructionCid = originalCid
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = instructionActions this
+        meta = metaWith [(metaInstructionStatus, show status)]
+
+      transferInstruction_acceptImpl self arg = acceptInstruction this self arg
+      transferInstruction_rejectImpl self arg = rejectInstruction this self arg
+      transferInstruction_withdrawImpl self arg = withdrawInstruction this self arg
+
+      transferInstruction_acceptExtraObservers _arg = observer this
+      transferInstruction_rejectExtraObservers _arg = observer this
+      transferInstruction_withdrawExtraObservers _arg = observer this
+
+    -- | Registry-specific action `actionEarmark` (advertised in
+    -- `availableActions` as `TIA_Custom`). The bank has started the fiat
+    -- payout; from now on only the bank can resolve the redemption.
+    choice DepositTransferInstruction_Earmark : ContractId DepositTransferInstruction
+      with
+        coreRef   : Text
+        extraArgs : ExtraArgs
+      controller inst.admin
+      do
+        require "only redemptions are earmarked" (kind == IK_Redemption)
+        require "redemption is not pending" (status == IS_Pending)
+        require "core-banking reference is required" (coreRef /= "")
+        assertWithinDeadline "transfer.executeBefore" transfer.executeBefore
+        _ <- fetchLiveState inst extraArgs.context
+        create this with
+          status = IS_Earmarked
+          coreBankingRef = coreRef
+          originalCid = Some (fromOptional (toInterfaceContractId self) originalCid)
+
+    -- | Housekeeping: return the funds of a pending instruction nobody acted
+    -- on before `executeBefore`. Earmarked redemptions never expire: the bank
+    -- must accept or reject them.
+    choice DepositTransferInstruction_Expire : TI.TransferInstructionResult
+      controller inst.admin
+      do
+        require "earmarked redemptions must be resolved by the bank" (status == IS_Pending)
+        assertDeadlineExceeded "transfer.executeBefore" transfer.executeBefore
+        returnFunds this "expired"
+
+instructionActions : DepositTransferInstruction -> Map.Map TI.TransferInstructionAction [[Party]]
+instructionActions t = case (t.kind, t.status, t.receiver) of
+  (IK_TransferToHolder, _, Some r) -> Map.fromList
+    [ (TI.TIA_Accept, [[r]])
+    , (TI.TIA_Reject, [[r]])
+    , (TI.TIA_Withdraw, [[t.sender]])
+    ]
+  (IK_Redemption, IS_Pending, _) -> Map.fromList
+    [ ((TI.TIA_Custom with id = actionEarmark), [[t.inst.admin]])
+    , (TI.TIA_Reject, [[t.inst.admin]])
+    , (TI.TIA_Withdraw, [[t.sender]])
+    ]
+  (IK_Redemption, IS_Earmarked, _) -> Map.fromList
+    [ (TI.TIA_Accept, [[t.inst.admin]])
+    , (TI.TIA_Reject, [[t.inst.admin]])
+    ]
+  _ -> Map.empty
+
+archiveSelf : ContractId TI.TransferInstruction -> Update ()
+archiveSelf self = archive (fromInterfaceContractId @DepositTransferInstruction self)
+
+acceptInstruction : DepositTransferInstruction -> ContractId TI.TransferInstruction -> TI.TransferInstruction_Accept -> Update TI.TransferInstructionResult
+acceptInstruction t self arg = do
+  let ctx = arg.extraArgs.context
+  case t.kind of
+    IK_TransferToHolder -> do
+      r <- case t.receiver of
+        Some p -> pure p
+        None -> abort "transfer instruction has no receiver"
+      requireActors "TransferInstruction_Accept" [r] arg.actors
+      assertWithinDeadline "transfer.executeBefore" t.transfer.executeBefore
+      _ <- fetchLiveState t.inst ctx
+      -- fail closed if either side was frozen after the instruction was made
+      senderAgCid <- getContextCid ctxSenderAccount ctx
+      _ <- fetchActiveAgreement t.inst t.sender t.senderAccountId senderAgCid
+      receiverAgCid <- getContextCid ctxReceiverAccount ctx
+      _ <- fetchActiveAgreement t.inst r t.receiverAccountId receiverAgCid
+      archiveSelf self
+      _ <- consumeLocked t.inst [t.inst.admin] t.lockedHoldingCid
+      newCid <- exercise receiverAgCid AccountAgreement_Credit with amount = t.transfer.amount
+      pure TI.TransferInstructionResult with
+        output = TI.TransferInstructionResult_Completed with
+          receiverHoldingCids = [toInterfaceContractId newCid]
+        senderChangeCids = []
+        meta = emptyMetadata
+
+    IK_Redemption -> do
+      requireActors "TransferInstruction_Accept (redemption)" [t.inst.admin] arg.actors
+      require "redemption must be earmarked before it is completed" (t.status == IS_Earmarked)
+      payoutRef <- requireMeta metaCoreBankingRef arg.extraArgs.meta
+      -- Not paused-checked on purpose: the fiat leg is already paid, so the
+      -- burn must be able to complete even during a kill-switch pause.
+      st <- fetchInstrumentState t.inst ctx
+      shardCid <- getContextCid ctxSupplyShard ctx
+      shard <- fetch (shardCid : ContractId SupplyShard)
+      require "supply shard belongs to another instrument" (sameInstrument shard.inst t.inst)
+      archiveSelf self
+      locked <- consumeLocked t.inst [t.inst.admin] t.lockedHoldingCid
+      requireEq "locked amount" t.transfer.amount locked.amount
+      _ <- exercise shardCid SupplyShard_Retire with amount = t.transfer.amount
+      _ <- create SettlementReceipt with
+        inst = t.inst
+        kind = RK_Redemption
+        instructionId = fromOptional payoutRef (lookupMeta metaInstructionId t.transfer.meta)
+        owner = t.sender
+        accountId = t.senderAccountId
+        amount = t.transfer.amount
+        coreBankingRef = payoutRef
+        retainUntil = addRelTime t.transfer.executeBefore st.limits.receiptRetention
+      pure TI.TransferInstructionResult with
+        output = TI.TransferInstructionResult_Completed with receiverHoldingCids = []
+        senderChangeCids = []
+        meta = metaWith [(metaCoreBankingRef, payoutRef)]
+
+rejectInstruction : DepositTransferInstruction -> ContractId TI.TransferInstruction -> TI.TransferInstruction_Reject -> Update TI.TransferInstructionResult
+rejectInstruction t self arg = do
+  case t.kind of
+    IK_TransferToHolder -> requireActors "TransferInstruction_Reject" (optionalToList t.receiver) arg.actors
+    IK_Redemption -> requireActors "TransferInstruction_Reject (redemption)" [t.inst.admin] arg.actors
+  archiveSelf self
+  returnFunds t "rejected"
+
+withdrawInstruction : DepositTransferInstruction -> ContractId TI.TransferInstruction -> TI.TransferInstruction_Withdraw -> Update TI.TransferInstructionResult
+withdrawInstruction t self arg = do
+  requireActors "TransferInstruction_Withdraw" [t.sender] arg.actors
+  require "an earmarked redemption cannot be withdrawn" (t.status == IS_Pending)
+  archiveSelf self
+  returnFunds t "withdrawn"
+
+-- | Release the locked funds back to the sender, whatever the account status
+-- (returning money must never be blocked by a freeze or a pause).
+-- The caller archives the instruction.
+returnFunds : DepositTransferInstruction -> Text -> Update TI.TransferInstructionResult
+returnFunds t reason = do
+  locked <- consumeLocked t.inst [t.inst.admin] t.lockedHoldingCid
+  cid <- returnToOwner t.inst t.sender t.senderAccountId locked.amount
+  pure TI.TransferInstructionResult with
+    output = TI.TransferInstructionResult_Failed
+    senderChangeCids = [toInterfaceContractId cid]
+    meta = metaWith [(metaReason, reason)]

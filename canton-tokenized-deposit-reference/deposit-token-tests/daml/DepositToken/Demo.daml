@@ -1,0 +1,44 @@
+-- | End-to-end demo for a **live ledger** (local sandbox or a dev network).
+--
+--   make sandbox      # terminal 1: Canton sandbox on localhost:6865
+--   make demo         # terminal 2: uploads the DARs and runs this script
+--
+-- Unlike the tests it never moves time, so it runs against wall-clock time.
+-- Party hints are fixed, so run it once per fresh sandbox.
+module DepositToken.Demo where
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import DepositToken.Test.Setup
+import DepositToken.Test.RegistryApi
+
+demo : Script ()
+demo = do
+  debug "1/5 launch instrument (issuer proposes, risk control accepts)"
+  w <- world
+  let b = w.bank
+
+  debug "2/5 four-eyes mint: 1,000.00 to Alice"
+  _ <- mint b w.alice "A-001" 0 1000.0 "demo-mint-1"
+
+  debug "3/5 Alice -> Bob 250.00 via the registry API (explicit disclosure)"
+  r <- walletTransfer b w.alice "A-001" (w.bob, "B-001") 250.0
+  instr <- pendingCid r
+
+  debug "4/5 Bob accepts"
+  acc <- acceptContextApi b instr
+  res <- submit (actAs w.bob <> discloseMany acc.disclosures) do
+    exerciseCmd instr TI.TransferInstruction_Accept with
+      actors = [w.bob]
+      extraArgs = ExtraArgs with context = acc.context; meta = emptyMetadata
+  expectCompleted res
+
+  debug "5/5 balances"
+  a <- balance b w.alice "A-001"
+  bo <- balance b w.bob "B-001"
+  s <- outstandingSupply b
+  debug ("  Alice " <> show a <> " | Bob " <> show bo <> " | supply " <> show s)
+  assertEqD "supply = sum of balances" s (a + bo)

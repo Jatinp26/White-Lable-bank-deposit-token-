@@ -1,0 +1,234 @@
+-- | Test world and helpers.
+--
+-- For brevity most tests submit with `readAs` on the registry admin where a
+-- wallet would, on a real network, attach the registry's contracts as
+-- explicitly disclosed contracts fetched from the issuer's registry API.
+-- The authorization being tested is identical: `readAs` grants visibility,
+-- never authority. `DepositToken.Test.Disclosure` runs the same flows the
+-- production way (disclosure only), via `DepositToken.Test.RegistryApi`.
+module DepositToken.Test.Setup where
+
+import Daml.Script
+import DA.List (sortOn)
+import DA.Optional (isNone)
+import DA.Time (addRelTime, days, hours)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import DepositToken.Types
+import DepositToken.Util (contextWith, contextCid, metaWith, sumDecimal)
+import DepositToken.Config
+import DepositToken.Holding
+import DepositToken.Account
+import DepositToken.Supply
+import DepositToken.Issuance
+import DepositToken.Bootstrap
+
+data Bank = Bank with
+    name       : Text
+    inst       : InstrumentInfo
+    compliance : Party
+    pauser     : Party
+    launch     : InstrumentLaunch
+  deriving (Eq, Show)
+
+adminOf : Bank -> Party
+adminOf b = b.inst.admin
+
+riskOf : Bank -> Party
+riskOf b = b.inst.riskControl
+
+-- | Launch a cash deposit-token instrument (2 decimals) through the two-key
+-- propose-accept.
+setupBank : Text -> Party -> Decimal -> [Decimal] -> Script Bank
+setupBank name = setupInstrument name "USD-TD" 2
+
+-- | Launch any instrument (the same registry code serves e.g. a tokenized
+-- bond at a depository, used as the asset leg in the DvP tests).
+setupInstrument : Text -> Text -> Int -> Party -> Decimal -> [Decimal] -> Script Bank
+setupInstrument name instrumentId decimals regulator supplyCap shardLimits = do
+  issuer <- allocateParty (name <> "-Issuer")
+  riskControl <- allocateParty (name <> "-RiskControl")
+  compliance <- allocateParty (name <> "-Compliance")
+  pauser <- allocateParty (name <> "-Pauser")
+  let inst = InstrumentInfo with
+        admin = issuer; riskControl; id = instrumentId; decimals; supervisors = [regulator]
+  proposal <- submit issuer do
+    createCmd InstrumentProposal with
+      inst; pauser; compliance; supplyCap; shardLimits
+      meta = metaWith [(keyPrefix <> "name", name <> " " <> instrumentId)]
+      limits = defaultLimits
+      collateralAccountRef = name <> "-COLLATERAL-001"
+  launch <- submit riskControl do exerciseCmd proposal InstrumentProposal_Accept
+  pure Bank with name; inst; compliance; pauser; launch
+
+-- | KYC by compliance, then the owner signs the agreement.
+openAccount : Bank -> Party -> Text -> Bool -> Script (ContractId AccountAgreement)
+openAccount b owner accountId autoAccept = do
+  now <- getTime
+  offer <- submit b.compliance do
+    exerciseCmd b.launch.onboardingCid OnboardingRole_OfferAccount with
+      owner; accountId; autoAccept
+      kycRef = "kyc-" <> accountId
+      kycValidUntil = addRelTime now (days 365)
+      termsHash = "terms-v1"
+  submit owner do exerciseCmd offer AccountOpeningOffer_Accept
+
+-- Ledger lookups ------------------------------------------------------------
+
+getStateCid : Bank -> Script (ContractId InstrumentState)
+getStateCid b = do
+  states <- query @InstrumentState (adminOf b)
+  case [cid | (cid, s) <- states, sameInstrument s.inst b.inst] of
+    [cid] -> pure cid
+    other -> abort ("expected one InstrumentState, found " <> show (length other))
+
+getShardCid : Bank -> Int -> Script (ContractId SupplyShard)
+getShardCid b i = do
+  shards <- query @SupplyShard (adminOf b)
+  case [cid | (cid, s) <- shards, sameInstrument s.inst b.inst, s.shardId == i] of
+    [cid] -> pure cid
+    _ -> abort ("shard not found: " <> show i)
+
+agreementOf : Bank -> Party -> Text -> Script (ContractId AccountAgreement)
+agreementOf b owner accountId = do
+  ags <- query @AccountAgreement owner
+  case [cid | (cid, a) <- ags, sameInstrument a.inst b.inst, a.owner == owner, a.accountId == accountId] of
+    [cid] -> pure cid
+    _ -> abort ("account agreement not found: " <> accountId)
+
+holdingsOf : Bank -> Party -> Text -> Script [(ContractId DepositHolding, DepositHolding)]
+holdingsOf b owner accountId = do
+  hs <- query @DepositHolding owner
+  pure (sortOn (\(_, h) -> h.amount)
+    [(cid, h) | (cid, h) <- hs, sameInstrument h.inst b.inst, h.owner == owner, h.accountId == accountId])
+
+unlockedCids : Bank -> Party -> Text -> Script [ContractId H.Holding]
+unlockedCids b owner accountId = do
+  hs <- holdingsOf b owner accountId
+  pure [toInterfaceContractId cid | (cid, h) <- hs, isNone h.lock]
+
+-- | Unlocked balance.
+balance : Bank -> Party -> Text -> Script Decimal
+balance b owner accountId = do
+  hs <- holdingsOf b owner accountId
+  pure (sumDecimal [h.amount | (_, h) <- hs, isNone h.lock])
+
+-- | Balance including locked holdings.
+grossBalance : Bank -> Party -> Text -> Script Decimal
+grossBalance b owner accountId = do
+  hs <- holdingsOf b owner accountId
+  pure (sumDecimal [h.amount | (_, h) <- hs])
+
+outstandingSupply : Bank -> Script Decimal
+outstandingSupply b = do
+  shards <- query @SupplyShard (adminOf b)
+  pure (sumDecimal [s.issued | (_, s) <- shards, sameInstrument s.inst b.inst])
+
+-- Flows ---------------------------------------------------------------------
+
+-- | Maker creates, checker approves.
+mint : Bank -> Party -> Text -> Int -> Decimal -> Text -> Script MintResult
+mint b owner accountId shard amount instructionId = do
+  req <- requestMint b owner accountId amount instructionId
+  approveMint b owner accountId shard req
+
+requestMint : Bank -> Party -> Text -> Decimal -> Text -> Script (ContractId MintRequest)
+requestMint b owner accountId amount instructionId = do
+  now <- getTime
+  submit (adminOf b) do
+    createCmd MintRequest with
+      inst = b.inst; owner; accountId; amount; instructionId
+      coreBankingRef = "CBS-" <> instructionId
+      expiresAt = addRelTime now (hours 1)
+
+approveMint : Bank -> Party -> Text -> Int -> ContractId MintRequest -> Script MintResult
+approveMint b owner accountId shard req = do
+  st <- getStateCid b
+  sc <- getShardCid b shard
+  ag <- agreementOf b owner accountId
+  submit (riskOf b) do
+    exerciseCmd req MintRequest_Approve with stateCid = st; shardCid = sc; agreementCid = ag
+
+holderAccount : Party -> Text -> H.Account
+holderAccount owner accountId = H.Account with owner = Some owner; provider = None; id = accountId
+
+burnAccount : Bank -> H.Account
+burnAccount b = H.Account with owner = None; provider = Some (adminOf b); id = burnAccountId
+
+mkTransfer : Bank -> H.Account -> H.Account -> Decimal -> [ContractId H.Holding] -> Script TI.Transfer
+mkTransfer b sender receiver amount inputs = do
+  now <- getTime
+  pure TI.Transfer with
+    sender; receiver; amount
+    instrumentId = H.InstrumentId with admin = adminOf b; id = b.inst.id
+    requestedAt = now
+    executeBefore = addRelTime now (hours 1)
+    inputHoldingCids = inputs
+    meta = emptyMetadata
+
+-- | The choice context a registry API would serve for a transfer.
+transferContext : Bank -> Party -> Text -> Optional (Party, Text) -> Script ChoiceContext
+transferContext b sender senderAcct receiver = do
+  st <- getStateCid b
+  sAg <- agreementOf b sender senderAcct
+  rEntries <- case receiver of
+    None -> pure []
+    Some (r, rAcct) -> do
+      rAg <- agreementOf b r rAcct
+      pure [contextCid ctxReceiverAccount rAg]
+  pure (contextWith ([contextCid ctxInstrumentState st, contextCid ctxSenderAccount sAg] <> rEntries))
+
+-- | Token Standard transfer of `amount` using all unlocked holdings as inputs.
+transferVia : Bank -> Party -> Text -> H.Account -> Decimal -> Script TI.TransferInstructionResult
+transferVia b sender senderAcct receiver amount = do
+  inputs <- unlockedCids b sender senderAcct
+  transfer <- mkTransfer b (holderAccount sender senderAcct) receiver amount inputs
+  let rInfo = case receiver.owner of
+        Some r | not (r == sender && receiver.id == senderAcct) -> Some (r, receiver.id)
+        _ -> None
+  ctx <- transferContext b sender senderAcct rInfo
+  submit (actAs sender <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer
+      actors = [sender]
+      extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+
+pendingCid : TI.TransferInstructionResult -> Script (ContractId TI.TransferInstruction)
+pendingCid r = case r.output of
+  TI.TransferInstructionResult_Pending cid -> pure cid
+  _ -> abort ("expected a pending transfer instruction, got " <> show r.output)
+
+expectCompleted : TI.TransferInstructionResult -> Script ()
+expectCompleted r = case r.output of
+  TI.TransferInstructionResult_Completed _ -> pure ()
+  _ -> abort ("expected a completed transfer, got " <> show r.output)
+
+expectFailed : TI.TransferInstructionResult -> Script ()
+expectFailed r = case r.output of
+  TI.TransferInstructionResult_Failed -> pure ()
+  _ -> abort ("expected a failed (returned) transfer, got " <> show r.output)
+
+assertEqD : Text -> Decimal -> Decimal -> Script ()
+assertEqD what expected actual =
+  assertMsg (what <> ": expected " <> show expected <> ", got " <> show actual) (expected == actual)
+
+-- | Standard world: one bank, regulator, Alice (auto-accept), Bob (manual).
+data World = World with
+    bank      : Bank
+    regulator : Party
+    alice     : Party
+    bob       : Party
+  deriving (Eq, Show)
+
+world : Script World
+world = do
+  regulator <- allocateParty "Regulator"
+  bank <- setupBank "Bank" regulator 1000000.0 [400000.0, 400000.0]
+  alice <- allocateParty "Alice"
+  bob <- allocateParty "Bob"
+  _ <- openAccount bank alice "A-001" True
+  _ <- openAccount bank bob "B-001" False
+  pure World with bank; regulator; alice; bob

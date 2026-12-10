@@ -1,0 +1,108 @@
+-- | A Daml Script model of the issuer's **off-ledger registry API**.
+--
+-- On a real network a wallet never sees the registry's internal contracts
+-- (the factory, `InstrumentState`, other people's account agreements) as a
+-- stakeholder. Before it submits a Token Standard choice it calls the
+-- issuer's registry HTTP API, which answers with three things:
+--
+--   1. the factory contract id to exercise,
+--   2. the `ChoiceContext` (key -> contract id) the choice will read,
+--   3. the **disclosed contracts** backing every id in 1 and 2
+--      (template id, contract id, created-event blob).
+--
+-- The wallet attaches 3 to its command submission (explicit disclosure).
+-- Visibility comes from the disclosure, authority from the wallet's own
+-- signature: nothing here grants the wallet any right it did not have.
+--
+-- The functions below compute exactly that answer, reading the ledger as the
+-- registry admin, as the bank's API service would (from its participant or
+-- from PQS). They are the spec for the HTTP service you build; see
+-- docs/REGISTRY-API.md for the matching endpoint shapes.
+module DepositToken.Test.RegistryApi where
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import DepositToken.Types
+import DepositToken.TransferInstruction (DepositTransferInstruction(..))
+import DepositToken.Util (contextWith, contextCid)
+
+import DepositToken.Test.Setup
+
+-- | What the registry API returns for one choice.
+data RegistryAnswer = RegistryAnswer with
+    context     : ChoiceContext
+    disclosures : [Disclosure]
+
+-- | Disclosure of a contract, read as the registry admin.
+discloseAs : Template t => Party -> ContractId t -> Script Disclosure
+discloseAs admin cid = do
+  od <- queryDisclosure admin cid
+  case od of
+    Some d -> pure d
+    None -> abort "registry API: contract not visible to the admin (archived?)"
+
+-- | `POST /registry/transfer-instruction/v1/transfer-factory`
+--
+-- Context for `TransferFactory_Transfer`: instrument state, the sender's
+-- agreement and, unless the transfer is a self-transfer or a redemption, the
+-- receiver's agreement. Disclosures: those contracts plus the factory.
+transferFactoryApi : Bank -> Party -> Text -> Optional (Party, Text) -> Script RegistryAnswer
+transferFactoryApi b sender senderAcct receiver = do
+  let admin = adminOf b
+  st <- getStateCid b
+  sAg <- agreementOf b sender senderAcct
+  rAg <- case receiver of
+    None -> pure []
+    Some (r, rAcct) -> do
+      cid <- agreementOf b r rAcct
+      pure [cid]
+  factoryD <- discloseAs admin b.launch.registryCid
+  stD <- discloseAs admin st
+  agDs <- mapA (discloseAs admin) (sAg :: rAg)
+  pure RegistryAnswer with
+    context = contextWith
+      ([contextCid ctxInstrumentState st, contextCid ctxSenderAccount sAg]
+        <> [contextCid ctxReceiverAccount cid | cid <- rAg])
+    disclosures = factoryD :: stD :: agDs
+
+-- | `POST /registry/transfer-instruction/v1/{id}/choice-contexts/accept`
+--
+-- Context for `TransferInstruction_Accept` of a holder-to-holder transfer:
+-- instrument state and both agreements. The disclosures also carry the
+-- sender's **locked holding**: the receiver is not a stakeholder of it, yet
+-- accepting consumes it.
+acceptContextApi : Bank -> ContractId TI.TransferInstruction -> Script RegistryAnswer
+acceptContextApi b instrCid = do
+  let admin = adminOf b
+  Some instr <- queryContractId admin (fromInterfaceContractId @DepositTransferInstruction instrCid)
+  receiver <- case instr.receiver of
+    Some r -> pure r
+    None -> abort "registry API: not a holder-to-holder transfer"
+  st <- getStateCid b
+  sAg <- agreementOf b instr.sender instr.senderAccountId
+  rAg <- agreementOf b receiver instr.receiverAccountId
+  ds <- sequence
+    [ discloseAs admin st, discloseAs admin sAg, discloseAs admin rAg
+    , discloseAs admin instr.lockedHoldingCid ]
+  pure RegistryAnswer with
+    context = contextWith
+      [ contextCid ctxInstrumentState st
+      , contextCid ctxSenderAccount sAg
+      , contextCid ctxReceiverAccount rAg ]
+    disclosures = ds
+
+-- | Wallet side: submit a Token Standard transfer using only the registry
+-- API's answer: `actAs sender`, no `readAs`.
+walletTransfer : Bank -> Party -> Text -> (Party, Text) -> Decimal -> Script TI.TransferInstructionResult
+walletTransfer b sender senderAcct (receiver, receiverAcct) amount = do
+  inputs <- unlockedCids b sender senderAcct
+  transfer <- mkTransfer b (holderAccount sender senderAcct) (holderAccount receiver receiverAcct) amount inputs
+  api <- transferFactoryApi b sender senderAcct (Some (receiver, receiverAcct))
+  submit (actAs sender <> discloseMany api.disclosures) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer
+      actors = [sender]
+      extraArgs = ExtraArgs with context = api.context; meta = emptyMetadata

@@ -1,0 +1,12 @@
+# dpm build --all builds in dependency order: the vendored Token Standard API
+# packages first, then the registry, the DvP app and the tests.
+packages:
+  - ./vendor/splice-token-standard/splice-api-token-metadata-v1
+  - ./vendor/splice-token-standard/splice-api-token-holding-v2
+  - ./vendor/splice-token-standard/splice-api-token-transfer-instruction-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-instruction-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-request-v2
+  - ./deposit-token
+  - ./dvp-settlement
+  - ./deposit-token-tests

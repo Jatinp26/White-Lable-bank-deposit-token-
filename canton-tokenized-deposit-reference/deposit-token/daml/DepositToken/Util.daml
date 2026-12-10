@@ -1,0 +1,84 @@
+-- | Small pure and Update helpers. No templates.
+module DepositToken.Util where
+
+import DA.List (dedup, sort)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+
+-- | Fail the transaction with a message unless the condition holds.
+require : Text -> Bool -> Update ()
+require = assertMsg
+
+-- | Fail unless the actual value equals the expected one, naming both.
+requireEq : (Eq a, Show a) => Text -> a -> a -> Update ()
+requireEq what expected actual =
+  assertMsg (what <> ": expected " <> show expected <> ", got " <> show actual) (expected == actual)
+
+-- | Set equality on parties (order and duplicates ignored). Token Standard
+-- `actors` are lists that represent sets.
+sameParties : [Party] -> [Party] -> Bool
+sameParties a b = dedup (sort a) == dedup (sort b)
+
+-- | Fail unless the choice was exercised by exactly the expected group.
+requireActors : Text -> [Party] -> [Party] -> Update ()
+requireActors what expected actors =
+  assertMsg (what <> ": actors must be exactly " <> show expected <> ", got " <> show actors)
+    (not (null actors) && sameParties expected actors)
+
+-- | No element occurs twice. Works for any `Eq` type (contract ids have no `Ord`).
+allDistinct : Eq a => [a] -> Bool
+allDistinct [] = True
+allDistinct (x :: xs) = x `notElem` xs && allDistinct xs
+
+-- | Every element is unique, for `Ord` types.
+uniqueOrd : Ord a => [a] -> Bool
+uniqueOrd xs = length (dedup xs) == length xs
+
+sumDecimal : [Decimal] -> Decimal
+sumDecimal = foldl (+) 0.0
+
+-- | `amount` is a whole number of the instrument's smallest unit.
+isWholeUnits : Int -> Decimal -> Bool
+isWholeUnits decimals amount =
+  let scaled = amount * (10.0 ^ decimals)
+  in intToDecimal (truncate scaled) == scaled
+
+-- | A positive amount expressed in whole units of the instrument.
+validAmount : Int -> Decimal -> Bool
+validAmount decimals amount = amount > 0.0 && isWholeUnits decimals amount
+
+-- Choice context ----------------------------------------------------------
+
+lookupContextCid : Text -> ChoiceContext -> Optional (ContractId t)
+lookupContextCid key ctx = case TextMap.lookup key ctx.values of
+  Some (AV_ContractId cid) -> Some (coerceContractId cid)
+  _ -> None
+
+-- | Contract id passed by the registry backend under `key`. The caller
+-- `fetch`es it with the concrete template type, which rejects a contract of
+-- any other template, so a wrong or forged entry cannot be smuggled in.
+getContextCid : Text -> ChoiceContext -> Update (ContractId t)
+getContextCid key ctx = case lookupContextCid key ctx of
+  Some cid -> pure cid
+  None -> abort ("missing choice-context entry " <> key)
+
+contextWith : [(Text, AnyValue)] -> ChoiceContext
+contextWith entries = ChoiceContext with values = TextMap.fromList entries
+
+contextCid : Text -> ContractId t -> (Text, AnyValue)
+contextCid key cid = (key, AV_ContractId (coerceContractId cid))
+
+-- Metadata ----------------------------------------------------------------
+
+lookupMeta : Text -> Metadata -> Optional Text
+lookupMeta key meta = TextMap.lookup key meta.values
+
+-- | A non-empty metadata value, or abort.
+requireMeta : Text -> Metadata -> Update Text
+requireMeta key meta = case lookupMeta key meta of
+  Some v | v /= "" -> pure v
+  _ -> abort ("missing metadata entry " <> key)
+
+metaWith : [(Text, Text)] -> Metadata
+metaWith entries = Metadata with values = TextMap.fromList entries
