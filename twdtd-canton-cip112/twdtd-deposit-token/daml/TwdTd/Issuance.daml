@@ -1,0 +1,85 @@
+-- | On-ledger four-eyes issuance.
+--
+-- Original pain point: `Account_Credit` was controlled by the issuer alone, so
+-- whoever held the issuer's actAs right (the relayer) could mint up to the cap
+-- without any second approval. Here:
+--
+--   maker   (issuer key, after core banking moved the customer's deposit into
+--            the segregated collateral account)  creates  MintRequest
+--   checker (risk-control key, independent)     approves MintRequest
+--            -> SupplyShard_Issue (cap)  -> AccountAgreement_Credit (KYC)
+--            -> SettlementReceipt
+--
+-- Every step needs both keys; neither the issuer nor risk control can create
+-- value alone, and the approval is bound to the exact amount, account and
+-- core-banking reference the maker proposed.
+module TwdTd.Issuance where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Time (addRelTime)
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Config
+import TwdTd.Holding
+import TwdTd.Account
+import TwdTd.Supply
+import TwdTd.Receipt
+
+data MintResult = MintResult with
+    holdingCid : ContractId DepositHolding
+    shardCid   : ContractId SupplyShard
+    receiptCid : ContractId SettlementReceipt
+  deriving (Eq, Show)
+
+template MintRequest
+  with
+    inst           : InstrumentInfo
+    owner          : Party
+    accountId      : Text
+    amount         : Decimal
+    instructionId  : Text
+      -- ^ Orchestrator intent id: idempotency key (also the commandId).
+    coreBankingRef : Text
+      -- ^ Core-banking posting that moved the fiat into the collateral account.
+    expiresAt      : Time
+  where
+    signatory inst.admin
+    observer  inst.riskControl, inst.supervisors
+    ensure validAmount inst.decimals amount
+      && instructionId /= ""
+      && coreBankingRef /= ""
+      && owner /= inst.admin && owner /= inst.riskControl
+
+    choice MintRequest_Approve : MintResult
+      with
+        stateCid     : ContractId InstrumentState
+        shardCid     : ContractId SupplyShard
+        agreementCid : ContractId AccountAgreement
+      controller inst.riskControl
+      do
+        assertWithinDeadline "mint request expiresAt" expiresAt
+        st <- fetchLiveStateCid inst stateCid
+        shard <- fetch shardCid
+        require "supply shard belongs to another instrument" (sameInstrument shard.inst inst)
+        _ <- fetchActiveAgreement inst owner accountId agreementCid
+        newShardCid <- exercise shardCid SupplyShard_Issue with amount
+        holdingCid <- exercise agreementCid AccountAgreement_Credit with amount
+        receiptCid <- create SettlementReceipt with
+          inst; kind = RK_Mint; instructionId; owner; accountId; amount; coreBankingRef
+          retainUntil = addRelTime expiresAt st.limits.receiptRetention
+        pure MintResult with holdingCid; shardCid = newShardCid; receiptCid
+
+    choice MintRequest_Reject : ()
+      with
+        reason : Text
+      controller inst.riskControl
+      do require "a reason is required" (reason /= "")
+
+    choice MintRequest_Withdraw : ()
+      controller inst.admin
+      do pure ()
+
+    choice MintRequest_Expire : ()
+      controller inst.admin
+      do assertDeadlineExceeded "mint request expiresAt" expiresAt

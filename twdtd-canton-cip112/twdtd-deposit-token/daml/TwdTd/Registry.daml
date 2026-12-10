@@ -1,0 +1,304 @@
+-- | The registry: one contract per instrument implementing the Token Standard
+-- V2 factories (CIP-0056 / CIP-0112):
+--
+--   TransferFactory    one-step and two-step transfers, self-transfers
+--                      (merge/split) and redemption (transfer to burn account)
+--   AllocationFactory  lock funds for a settlement (DvP / PvP / netting)
+--   SettlementFactory  settle a batch of allocations atomically
+--
+-- Wallets never see this contract as a stakeholder. They get it, plus the
+-- choice context (`InstrumentState`, the account agreements, a supply shard),
+-- as explicitly disclosed contracts from the bank's registry API, exactly as
+-- for Canton Coin. That replaces the original `readAs issuer` submissions,
+-- which only worked when every party sat on the bank's own participant.
+module TwdTd.Registry where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Optional (isNone, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (subTime)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+import Splice.Api.Token.AllocationV2 qualified as AL
+import Splice.Api.Token.AllocationInstructionV2 qualified as AI
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Config
+import TwdTd.Holding
+import TwdTd.Account
+import TwdTd.TransferInstruction
+import TwdTd.Allocation
+
+template TokenRegistry
+  with
+    inst : InstrumentInfo
+    meta : Metadata
+      -- ^ e.g. name, currency, issuer LEI, terms URL.
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure inst.id /= ""
+      && inst.decimals >= 0 && inst.decimals <= 10
+      && inst.admin /= inst.riskControl
+      && inst.admin `notElem` inst.supervisors
+      && inst.riskControl `notElem` inst.supervisors
+
+    interface instance TI.TransferFactory for TokenRegistry where
+      view = TI.TransferFactoryView with admin = inst.admin; meta
+      transferFactory_transferImpl _self arg = transferImpl this arg
+      transferFactory_publicFetchImpl _self _arg = pure (view (toInterface @TI.TransferFactory this))
+      transferFactory_transferExtraObservers _arg = observer this
+
+    interface instance AI.AllocationFactory for TokenRegistry where
+      view = AI.AllocationFactoryView with admin = inst.admin; meta
+      allocationFactory_allocateImpl _self arg = allocateImpl this arg
+      allocationFactory_publicFetchImpl _self _arg = pure (view (toInterface @AI.AllocationFactory this))
+      allocationFactory_allocateExtraObservers _arg = observer this
+
+    interface instance AL.SettlementFactory for TokenRegistry where
+      view = AL.SettlementFactoryView with admin = inst.admin; meta
+      settlementFactory_settleBatchImpl _self arg = settleBatchImpl this arg
+      settlementFactory_publicFetchImpl _self _arg = pure (view (toInterface @AL.SettlementFactory this))
+      settlementFactory_settleBatchExtraObservers _arg = observer this
+
+-- Helpers -----------------------------------------------------------------
+
+instrumentIdOf : InstrumentInfo -> H.InstrumentId
+instrumentIdOf inst = H.InstrumentId with admin = inst.admin; id = inst.id
+
+isBurnAccount : InstrumentInfo -> H.Account -> Bool
+isBurnAccount inst acct =
+  isNone acct.owner && acct.provider == Some inst.admin && acct.id == burnAccountId
+
+-- | Owner of a regular holder account. Accounts with a provider are not
+-- offered by this registry (the bank itself is the account servicer).
+holderOf : Text -> H.Account -> Update Party
+holderOf what acct = do
+  require (what <> ": accounts with a provider are not supported") (isNone acct.provider)
+  case acct.owner of
+    Some p -> pure p
+    None -> abort (what <> ": account must have an owner")
+
+-- TransferFactory -----------------------------------------------------------
+
+transferImpl : TokenRegistry -> TI.TransferFactory_Transfer -> Update TI.TransferInstructionResult
+transferImpl reg arg = do
+  let inst = reg.inst
+      tr = arg.transfer
+      ctx = arg.extraArgs.context
+  st <- fetchLiveState inst ctx
+  requireEq "transfer.instrumentId" (instrumentIdOf inst) tr.instrumentId
+  sender <- holderOf "transfer.sender" tr.sender
+  requireActors "TransferFactory_Transfer" [sender] arg.actors
+  require ("transfer amount must be a positive multiple of 10^-" <> show inst.decimals)
+    (validAmount inst.decimals tr.amount)
+  assertDeadlineExceeded "transfer.requestedAt" tr.requestedAt
+  assertWithinDeadline "transfer.executeBefore" tr.executeBefore
+  require "transfer.executeBefore is too far after requestedAt"
+    (subTime tr.executeBefore tr.requestedAt <= st.limits.maxTransferTtl)
+
+  -- sender: active, KYC valid, not frozen
+  senderAgCid <- getContextCid ctxSenderAccount ctx
+  _ <- fetchActiveAgreement inst sender tr.sender.id senderAgCid
+
+  -- spend inputs (all archived, so duplicates of this transfer conflict)
+  total <- consumeUnlocked inst sender tr.sender.id tr.inputHoldingCids
+  senderChangeCids <- mkChange inst sender tr.sender.id total tr.amount
+
+  if isBurnAccount inst tr.receiver
+    then do
+      -- Redemption request: lock and wait for the bank (see TransferInstruction).
+      locked <- mkHolding inst sender tr.sender.id tr.amount
+        (Some (mkLock [inst.admin] (Some tr.executeBefore) lockContextRedemption))
+      instrCid <- create DepositTransferInstruction with
+        inst; transfer = tr; sender
+        kind = IK_Redemption; status = IS_Pending
+        senderAccountId = tr.sender.id
+        receiver = None; receiverAccountId = burnAccountId
+        lockedHoldingCid = locked
+        coreBankingRef = ""
+        originalCid = None
+      pure TI.TransferInstructionResult with
+        output = TI.TransferInstructionResult_Pending with
+          transferInstructionCid = toInterfaceContractId instrCid
+        senderChangeCids
+        meta = emptyMetadata
+    else do
+      receiver <- holderOf "transfer.receiver" tr.receiver
+      if receiver == sender && tr.receiver.id == tr.sender.id
+        then do
+          -- Self-transfer: how Token Standard wallets merge and split.
+          cid <- mkHolding inst sender tr.sender.id tr.amount None
+          pure TI.TransferInstructionResult with
+            output = TI.TransferInstructionResult_Completed with
+              receiverHoldingCids = [toInterfaceContractId cid]
+            senderChangeCids
+            meta = emptyMetadata
+        else do
+          receiverAgCid <- getContextCid ctxReceiverAccount ctx
+          receiverAg <- fetchActiveAgreement inst receiver tr.receiver.id receiverAgCid
+          if receiverAg.autoAccept
+            then do
+              -- One step: the receiver's agreement is its pre-approval.
+              cid <- exercise receiverAgCid AccountAgreement_Credit with amount = tr.amount
+              pure TI.TransferInstructionResult with
+                output = TI.TransferInstructionResult_Completed with
+                  receiverHoldingCids = [toInterfaceContractId cid]
+                senderChangeCids
+                meta = emptyMetadata
+            else do
+              locked <- mkHolding inst sender tr.sender.id tr.amount
+                (Some (mkLock [inst.admin] (Some tr.executeBefore) lockContextTransfer))
+              instrCid <- create DepositTransferInstruction with
+                inst; transfer = tr; sender
+                kind = IK_TransferToHolder; status = IS_Pending
+                senderAccountId = tr.sender.id
+                receiver = Some receiver; receiverAccountId = tr.receiver.id
+                lockedHoldingCid = locked
+                coreBankingRef = ""
+                originalCid = None
+              pure TI.TransferInstructionResult with
+                output = TI.TransferInstructionResult_Pending with
+                  transferInstructionCid = toInterfaceContractId instrCid
+                senderChangeCids
+                meta = emptyMetadata
+
+-- AllocationFactory ---------------------------------------------------------
+
+allocateImpl : TokenRegistry -> AI.AllocationFactory_Allocate -> Update AI.AllocationInstructionResult
+allocateImpl reg arg = do
+  let inst = reg.inst
+      spec = arg.allocation
+      settlement = arg.settlement
+      ctx = arg.extraArgs.context
+  st <- fetchLiveState inst ctx
+  requireEq "allocation.admin" inst.admin spec.admin
+  owner <- holderOf "allocation.authorizer" spec.authorizer
+  requireActors "AllocationFactory_Allocate" [owner] arg.actors
+  require "iterated settlement (nextIterationFunding) is not supported by this registry"
+    (isNone spec.nextIterationFunding)
+  deadline <- case spec.settlementDeadline of
+    Some d -> pure d
+    None -> abort "this registry requires a settlementDeadline"
+  assertDeadlineExceeded "requestedAt" arg.requestedAt
+  assertWithinDeadline "allocation.settlementDeadline" deadline
+  require "settlementDeadline is too far after requestedAt"
+    (subTime deadline arg.requestedAt <= st.limits.maxAllocationTtl)
+  require "settlement id is required" (settlement.id /= "")
+  require "settlement needs distinct executors"
+    (not (null settlement.executors) && allDistinct settlement.executors)
+  require "allocation must authorize at least one leg side" (not (null spec.transferLegSides))
+  forA_ spec.transferLegSides $ \s -> do
+    requireEq "transfer leg instrument" inst.id s.instrumentId
+    require ("leg amount must be a positive multiple of 10^-" <> show inst.decimals)
+      (validAmount inst.decimals s.amount)
+    require "the other side must be an owned account" (isSome s.otherside.owner)
+    require "the other side must be a different account" (s.otherside /= spec.authorizer)
+  require "each (transferLegId, side) may appear once"
+    (uniqueOrd (map (\s -> (s.transferLegId, s.side)) spec.transferLegSides))
+
+  agCid <- getContextCid ctxSenderAccount ctx
+  _ <- fetchActiveAgreement inst owner spec.authorizer.id agCid
+
+  let funding = max 0.0 (negate (allocationNet spec))
+  (lockedHoldingCid, change) <-
+    if funding > 0.0
+      then do
+        total <- consumeUnlocked inst owner spec.authorizer.id arg.inputHoldingCids
+        change <- mkChange inst owner spec.authorizer.id total funding
+        locked <- mkHolding inst owner spec.authorizer.id funding
+          (Some (mkLock [inst.admin] (Some deadline) (lockContextAllocation settlement.id)))
+        pure (Some locked, change)
+      else
+        -- Pure receiver: nothing to lock; inputs are returned untouched.
+        pure (None, arg.inputHoldingCids)
+
+  allocCid <- create DepositAllocation with
+    inst; owner; settlement
+    allocation = spec
+    lockedHoldingCid
+    lockedAmount = funding
+    createdAt = arg.requestedAt
+  pure AI.AllocationInstructionResult with
+    output = AI.AllocationInstructionResult_Completed with
+      allocationCid = toInterfaceContractId allocCid
+    authorizerChangeCids = TextMap.fromList [(inst.id, change)]
+    meta = emptyMetadata
+
+-- SettlementFactory ---------------------------------------------------------
+
+-- | One authorized (or required) side of a transfer leg, normalized so that
+-- the batch check is a plain multiset comparison.
+data LegSideKey = LegSideKey with
+    legId      : Text
+    side       : AL.TransferSide
+    account    : H.Account
+    otherside  : H.Account
+    amount     : Decimal
+  deriving (Eq, Ord, Show)
+
+requiredSides : AL.TransferLeg -> [LegSideKey]
+requiredSides l =
+  [ LegSideKey with legId = l.transferLegId; side = AL.SenderSide; account = l.sender; otherside = l.receiver; amount = l.amount
+  , LegSideKey with legId = l.transferLegId; side = AL.ReceiverSide; account = l.receiver; otherside = l.sender; amount = l.amount
+  ]
+
+authorizedSides : DepositAllocation -> [LegSideKey]
+authorizedSides a =
+  [ LegSideKey with
+      legId = s.transferLegId; side = s.side
+      account = a.allocation.authorizer; otherside = s.otherside; amount = s.amount
+  | s <- a.allocation.transferLegSides ]
+
+settleBatchImpl : TokenRegistry -> AL.SettlementFactory_SettleBatch -> Update AL.SettlementFactory_SettleBatchResult
+settleBatchImpl reg arg = do
+  let inst = reg.inst
+      settlement = arg.settlement
+      legs = arg.transferLegs
+  _ <- fetchLiveState inst arg.extraArgs.context
+  requireActors "SettlementFactory_SettleBatch" settlement.executors arg.actors
+  require "at least one transfer leg is required" (not (null legs))
+  require "transfer leg ids must be unique" (uniqueOrd (map (.transferLegId) legs))
+  forA_ legs $ \l -> do
+    requireEq "transfer leg instrument" inst.id l.instrumentId
+    require "leg amount must be positive" (l.amount > 0.0)
+    require "leg sender and receiver must be owned, distinct accounts"
+      (isSome l.sender.owner && isSome l.receiver.owner && l.sender /= l.receiver)
+  require "allocations must be distinct" (allDistinct (map (.allocationCid) arg.allocations))
+
+  -- Only this registry's own allocations count as proof of authorization: a
+  -- foreign template implementing the Allocation interface could claim to
+  -- authorize a send without locking anything.
+  allocs <- forA arg.allocations $ \fa -> do
+    require "iterated settlement is not supported"
+      (null fa.extraTransferLegSides && isNone fa.nextIterationFunding)
+    found <- fetchFromInterface @DepositAllocation fa.allocationCid
+    case found of
+      None -> abort "allocation was not created by a TWD-TD registry"
+      Some (_, a) -> do
+        require "allocation belongs to another instrument" (sameInstrument a.inst inst)
+        requireEq "allocation settlement" settlement a.settlement
+        pure a
+
+  -- Exactness: every leg is authorized on both sides, exactly once, and the
+  -- allocations authorize nothing beyond these legs.
+  require "allocations must authorize exactly the transfer legs (both sides, once each)"
+    (sort (concatMap authorizedSides allocs) == sort (concatMap requiredSides legs))
+  -- Conservation: the batch neither creates nor destroys value.
+  require "batch must conserve value"
+    (sumDecimal (map (\a -> allocationNet a.allocation) allocs) == 0.0)
+
+  results <- forA arg.allocations $ \fa ->
+    exercise fa.allocationCid AL.Allocation_Settle with
+      actors = inst.admin :: inst.riskControl :: settlement.executors
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs = arg.extraArgs
+  pure AL.SettlementFactory_SettleBatchResult with
+    allocationSettleResults = results
+    meta = emptyMetadata

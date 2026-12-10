@@ -1,0 +1,22 @@
+# TWD tokenized deposit registry (production DAR). No daml-script here: this is
+# the package uploaded to the participants.
+sdk-version: 3.5.2
+name: twdtd-deposit-token
+version: 1.0.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  # Canton Network Token Standard V2 (CIP-0056 / CIP-0112) interface packages.
+  # For a network deployment use the DARs shipped with the Splice release the
+  # network runs (same names and versions), not locally rebuilt ones: wallets
+  # and other apps resolve the interfaces by package id.
+  - ../vendor/splice-token-standard/splice-api-token-metadata-v1/.daml/dist/splice-api-token-metadata-v1-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-holding-v2/.daml/dist/splice-api-token-holding-v2-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-transfer-instruction-v2/.daml/dist/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-allocation-v2/.daml/dist/splice-api-token-allocation-v2-1.0.0.dar
+  - ../vendor/splice-token-standard/splice-api-token-allocation-instruction-v2/.daml/dist/splice-api-token-allocation-instruction-v2-1.0.0.dar
+build-options:
+  # LF 2.1 = the target of the Token Standard API packages; runs on PV 34+.
+  - --target=2.1

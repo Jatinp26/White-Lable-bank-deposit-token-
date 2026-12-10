@@ -1,0 +1,157 @@
+-- | Allocations (Token Standard V2 `Allocation`): an account holder's
+-- authorization to send and/or receive TWD-TD as part of a settlement that
+-- executors run atomically across registries (DvP, PvP, interbank netting).
+--
+-- Funding model: only the net outflow is locked (V2 "net allocation").
+-- Iterated settlement (`nextIterationFunding`) is not offered in this version
+-- and is refused at allocation time, so every allocation settles at most once
+-- with exactly the leg sides it was created with.
+module TwdTd.Allocation where
+
+import DA.Action (when)
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import DA.Optional (fromSome, isNone, isSome, optionalToList)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.AllocationV2 qualified as AL
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Holding
+import TwdTd.Account
+
+template DepositAllocation
+  with
+    inst             : InstrumentInfo
+    owner            : Party
+    settlement       : AL.SettlementInfo
+    allocation       : AL.AllocationSpecification
+    lockedHoldingCid : Optional (ContractId DepositHolding)
+    lockedAmount     : Decimal
+      -- ^ Net outflow locked at allocation time (0 for pure receivers).
+    createdAt        : Time
+  where
+    signatory inst.admin, inst.riskControl, owner
+    observer  settlement.executors, inst.supervisors
+    ensure allocation.admin == inst.admin
+      && allocation.authorizer.owner == Some owner
+      && lockedAmount >= 0.0
+      && isSome lockedHoldingCid == (lockedAmount > 0.0)
+      && lockedAmount == max 0.0 (negate (allocationNet allocation))
+      && isNone allocation.nextIterationFunding
+      && isSome allocation.settlementDeadline
+      && not (null settlement.executors)
+
+    interface instance AL.Allocation for DepositAllocation where
+      view = AL.AllocationView with
+        originalAllocationCid = None
+        settlement
+        allocation
+        holdingCids = map toInterfaceContractId (optionalToList lockedHoldingCid)
+        createdAt
+        numIterations = 0
+        expiresAt = allocation.settlementDeadline
+        availableActions = Map.fromList
+          [ (AL.AA_Settle, [inst.admin :: inst.riskControl :: settlement.executors])
+          , (AL.AA_Cancel, [settlement.executors, [inst.admin]])
+          , (AL.AA_Withdraw, [[owner]])
+          ]
+        meta = emptyMetadata
+
+      allocation_settleImpl self arg = settleAllocation this self arg
+      allocation_cancelImpl self arg = cancelAllocation this self arg
+      allocation_withdrawImpl self arg = withdrawAllocation this self arg
+
+      allocation_settleExtraObservers _arg = observer this
+      allocation_cancelExtraObservers _arg = observer this
+      allocation_withdrawExtraObservers _arg = observer this
+
+-- | Net incoming amount authorized by the allocation: receipts minus sends.
+allocationNet : AL.AllocationSpecification -> Decimal
+allocationNet spec = sumDecimal
+  [ case s.side of
+      AL.ReceiverSide -> s.amount
+      AL.SenderSide -> negate s.amount
+  | s <- spec.transferLegSides ]
+
+deadlineOf : DepositAllocation -> Time
+deadlineOf a = fromSome a.allocation.settlementDeadline  -- `ensure` guarantees Some
+
+archiveAllocation : ContractId AL.Allocation -> Update ()
+archiveAllocation self = archive (fromInterfaceContractId @DepositAllocation self)
+
+-- | Settle with exactly the authorized leg sides. Normally exercised by
+-- `SettlementFactory_SettleBatch`, which first proves that the batch matches
+-- every send with a receive and conserves value.
+--
+-- Deliberate tightening of the standard's default: the actors must be the
+-- admin, risk control AND the executors. Settling an allocation alone could
+-- credit a receiver without the matching debit, so it must never be possible
+-- with the issuer key alone; inside SettleBatch, risk control's authority is
+-- present because it co-signs the registry.
+settleAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Settle -> Update AL.AllocationResult
+settleAllocation a self arg = do
+  requireActors "Allocation_Settle" (a.inst.admin :: a.inst.riskControl :: a.settlement.executors) arg.actors
+  require "iterated settlement is not supported"
+    (null arg.extraTransferLegSides && isNone arg.nextIterationFunding)
+  assertWithinDeadline "allocation.settlementDeadline" (deadlineOf a)
+  -- fail closed: the authorizer must still be active and KYC-valid now
+  agCid <- getContextCid (ctxAccountOf a.owner a.allocation.authorizer.id) arg.extraArgs.context
+  _ <- fetchActiveAgreement a.inst a.owner a.allocation.authorizer.id agCid
+  archiveAllocation self
+  forA_ a.lockedHoldingCid $ \cid -> consumeLocked a.inst [a.inst.admin] cid
+  let newBalance = a.lockedAmount + allocationNet a.allocation
+  require "allocation is underfunded" (newBalance >= 0.0)
+  credited <-
+    if newBalance > 0.0
+      then do
+        cid <- exercise agCid AccountAgreement_Credit with amount = newBalance
+        pure [toInterfaceContractId cid]
+      else pure []
+  pure AL.AllocationResult with
+    output = AL.AllocationResult_Settled with nextIterationAllocationCid = None
+    authorizerHoldingCids = TextMap.fromList [(a.inst.id, credited)]
+    meta = emptyMetadata
+
+-- | Executors call off the settlement; or the admin cleans up after the
+-- deadline (DoS protection: locks never outlive the deadline for long).
+cancelAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Cancel -> Update AL.AllocationResult
+cancelAllocation a self arg = do
+  if sameParties a.settlement.executors arg.actors
+    then pure ()
+    else if sameParties [a.inst.admin] arg.actors
+      then assertDeadlineExceeded "allocation.settlementDeadline" (deadlineOf a)
+      else abort ("Allocation_Cancel: actors must be the executors, or the admin after the deadline; got " <> show arg.actors)
+  archiveAllocation self
+  returned <- release a
+  pure AL.AllocationResult with
+    output = AL.AllocationResult_Cancelled
+    authorizerHoldingCids = TextMap.fromList [(a.inst.id, returned)]
+    meta = emptyMetadata
+
+-- | The authorizer takes back an allocation. Committed allocations only
+-- after the deadline, so executors can rely on them until then.
+withdrawAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Withdraw -> Update AL.AllocationResult
+withdrawAllocation a self arg = do
+  requireActors "Allocation_Withdraw" [a.owner] arg.actors
+  when a.allocation.committed $
+    assertDeadlineExceeded "committed allocation: settlementDeadline" (deadlineOf a)
+  archiveAllocation self
+  returned <- release a
+  pure AL.AllocationResult with
+    output = AL.AllocationResult_Withdrawn
+    authorizerHoldingCids = TextMap.fromList [(a.inst.id, returned)]
+    meta = emptyMetadata
+
+-- | Unlock the funds, whatever the account status.
+release : DepositAllocation -> Update [ContractId H.Holding]
+release a = case a.lockedHoldingCid of
+  None -> pure []
+  Some cid -> do
+    h <- consumeLocked a.inst [a.inst.admin] cid
+    newCid <- returnToOwner a.inst a.owner a.allocation.authorizer.id h.amount
+    pure [toInterfaceContractId newCid]

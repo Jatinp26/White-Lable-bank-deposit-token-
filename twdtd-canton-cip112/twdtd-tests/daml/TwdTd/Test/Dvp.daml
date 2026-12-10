@@ -1,0 +1,185 @@
+-- | Atomic DvP across two registries through the Token Standard V2 allocation
+-- flow: Bank A's TWD-TD (cash leg) against a depository's government bond
+-- (asset leg), settled by a clearing executor in one transaction.
+module TwdTd.Test.Dvp where
+
+import Daml.Script
+import DA.Time (addRelTime, days, hours)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.AllocationV2 qualified as AL
+import Splice.Api.Token.AllocationInstructionV2 qualified as AI
+import Splice.Api.Token.AllocationRequestV2 qualified as AR
+
+import TwdTd.Types
+import TwdTd.Util (contextWith, contextCid)
+import TwdTd.Dvp.Trade
+
+import TwdTd.Test.Setup
+
+data DvpWorld = DvpWorld with
+    bank       : Bank
+    depository : Bank
+    executor   : Party
+    alice      : Party
+    bob        : Party
+    settlement : AL.SettlementInfo
+    tradeCid   : ContractId DvpTrade
+  deriving (Eq, Show)
+
+-- | Alice buys 5 bonds from Bob for 5,000 TWD-TD.
+dvpWorld : Script DvpWorld
+dvpWorld = do
+  regulator <- allocateParty "FSC-Regulator"
+  bank <- setupBank "BankA" regulator 1000000.0 [500000.0]
+  depository <- setupInstrument "TDCC" "TWGB-2031" regulator 1000000.0 [1000000.0]
+  executor <- allocateParty "Clearing"
+  alice <- allocateParty "Alice"
+  bob <- allocateParty "Bob"
+  _ <- openAccount bank alice "A-001" True
+  _ <- openAccount bank bob "B-001" False
+  _ <- openAccount depository alice "BOND-A" True
+  _ <- openAccount depository bob "BOND-B" True
+  _ <- mint bank alice "A-001" 0 8000.0 "cash-1"
+  _ <- mint depository bob "BOND-B" 0 20.0 "bond-1"
+  now <- getTime
+  let settlement = AL.SettlementInfo with
+        executors = [executor]; id = "TRADE-2026-12-10-0001"; cid = None; meta = emptyMetadata
+      leg legId b from fromAcct to toAcct amount = DvpLeg with
+        admin = adminOf b
+        leg = AL.TransferLeg with
+          transferLegId = legId
+          sender = holderAccount from fromAcct
+          receiver = holderAccount to toAcct
+          amount
+          instrumentId = b.inst.id
+          meta = emptyMetadata
+  tradeCid <- submit executor do
+    createCmd DvpTrade with
+      executor; settlement
+      settleBefore = addRelTime now (days 1)
+      legs =
+        [ leg "cash" bank alice "A-001" bob "B-001" 5000.0
+        , leg "bond" depository bob "BOND-B" alice "BOND-A" 5.0
+        ]
+  pure DvpWorld with bank; depository; executor; alice; bob; settlement; tradeCid
+
+registryOf : DvpWorld -> Party -> Bank
+registryOf w a = if a == adminOf w.bank then w.bank else w.depository
+
+-- | Wallet behaviour: create the allocation a request asks for and accept the
+-- request in the same transaction.
+allocateFor : DvpWorld -> Party -> Text -> Script (ContractId AL.Allocation)
+allocateFor w owner accountId = do
+  reqs <- query @DvpAllocationRequest owner
+  case [(cid, r, spec) | (cid, r) <- reqs, spec <- r.allocations, spec.authorizer == holderAccount owner accountId] of
+    [(reqCid, r, spec)] -> do
+      let b = registryOf w spec.admin
+      now <- getTime
+      inputs <- unlockedCids b owner accountId
+      st <- getStateCid b
+      ag <- agreementOf b owner accountId
+      let allocateCmd = exerciseCmd (toInterfaceContractId @AI.AllocationFactory b.launch.registryCid)
+            AI.AllocationFactory_Allocate with
+              settlement = r.settlement
+              allocation = spec
+              requestedAt = now
+              inputHoldingCids = inputs
+              extraArgs = ExtraArgs with
+                context = contextWith [contextCid ctxInstrumentState st, contextCid ctxSenderAccount ag]
+                meta = emptyMetadata
+              actors = [owner]
+          acceptCmd = exerciseCmd (toInterfaceContractId @AR.AllocationRequest reqCid)
+            AR.AllocationRequest_Accept with
+              actors = [owner]
+              extraArgs = ExtraArgs with context = contextWith []; meta = emptyMetadata
+      res <- submit (actAs owner <> readAs [adminOf b]) (allocateCmd <* acceptCmd)
+      case res.output of
+        AI.AllocationInstructionResult_Completed cid -> pure cid
+        other -> abort ("expected a completed allocation, got " <> show other)
+    other -> abort ("expected one allocation request for " <> accountId <> ", got " <> show (length other))
+
+-- | The executor's batch for one registry: its allocations and the context
+-- its registry API would serve (state + every authorizer's agreement).
+batchFor : Bank -> [(Party, Text, ContractId AL.Allocation)] -> Script DvpBatch
+batchFor b allocs = do
+  st <- getStateCid b
+  agEntries <- forA allocs $ \(p, acct, _) -> do
+    ag <- agreementOf b p acct
+    pure (contextCid (ctxAccountOf p acct) ag)
+  pure DvpBatch with
+    admin = adminOf b
+    factoryCid = toInterfaceContractId @AL.SettlementFactory b.launch.registryCid
+    allocations =
+      [ AL.FinalizedAllocation with allocationCid = cid; extraTransferLegSides = []; nextIterationFunding = None
+      | (_, _, cid) <- allocs ]
+    extraArgs = ExtraArgs with
+      context = contextWith (contextCid ctxInstrumentState st :: agEntries)
+      meta = emptyMetadata
+
+settleAs : DvpWorld -> [DvpBatch] -> Commands [AL.SettlementFactory_SettleBatchResult]
+settleAs w batches = exerciseCmd w.tradeCid DvpTrade_Settle with batches
+
+readers : DvpWorld -> SubmitOptions
+readers w = actAs w.executor <> readAs [adminOf w.bank, adminOf w.depository]
+
+test_dvp_interbank_atomic : Script ()
+test_dvp_interbank_atomic = do
+  w <- dvpWorld
+  now <- getTime
+  _ <- submit w.executor do
+    exerciseCmd w.tradeCid DvpTrade_RequestAllocations with requestedAt = now
+  aCash <- allocateFor w w.alice "A-001"
+  bCash <- allocateFor w w.bob "B-001"
+  bBond <- allocateFor w w.bob "BOND-B"
+  aBond <- allocateFor w w.alice "BOND-A"
+  -- funds are locked, not moved
+  balance w.bank w.alice "A-001" >>= assertEqD "alice cash unlocked while allocated" 3000.0
+  grossBalance w.bank w.alice "A-001" >>= assertEqD "alice cash gross" 8000.0
+
+  cashBatch <- batchFor w.bank [(w.alice, "A-001", aCash), (w.bob, "B-001", bCash)]
+  bondBatch <- batchFor w.depository [(w.bob, "BOND-B", bBond), (w.alice, "BOND-A", aBond)]
+
+  -- one registry alone cannot settle the trade
+  submitMustFail (readers w) do settleAs w [cashBatch]
+  -- a batch that drops Bob's receive authorization is rejected
+  let partialCash = cashBatch with allocations = take 1 cashBatch.allocations
+  submitMustFail (readers w) do settleAs w [partialCash, bondBatch]
+  -- Alice cannot pull her committed allocation before the deadline
+  submitMustFail (actAs w.alice <> readAs [adminOf w.bank]) do
+    exerciseCmd aCash AL.Allocation_Withdraw with
+      actors = [w.alice]; extraArgs = ExtraArgs with context = contextWith []; meta = emptyMetadata
+
+  _ <- submit (readers w) do settleAs w [cashBatch, bondBatch]
+
+  grossBalance w.bank w.alice "A-001" >>= assertEqD "alice paid 5000" 3000.0
+  grossBalance w.bank w.bob "B-001" >>= assertEqD "bob received 5000" 5000.0
+  grossBalance w.depository w.bob "BOND-B" >>= assertEqD "bob delivered 5 bonds" 15.0
+  grossBalance w.depository w.alice "BOND-A" >>= assertEqD "alice received 5 bonds" 5.0
+  outstandingSupply w.bank >>= assertEqD "cash supply unchanged" 8000.0
+  outstandingSupply w.depository >>= assertEqD "bond supply unchanged" 20.0
+
+test_dvp_unwinds_after_deadline : Script ()
+test_dvp_unwinds_after_deadline = do
+  w <- dvpWorld
+  now <- getTime
+  _ <- submit w.executor do
+    exerciseCmd w.tradeCid DvpTrade_RequestAllocations with requestedAt = now
+  aCash <- allocateFor w w.alice "A-001"
+  bCash <- allocateFor w w.bob "B-001"
+  bBond <- allocateFor w w.bob "BOND-B"
+  aBond <- allocateFor w w.alice "BOND-A"
+  passTime (days 1 + hours 1)
+  cashBatch <- batchFor w.bank [(w.alice, "A-001", aCash), (w.bob, "B-001", bCash)]
+  bondBatch <- batchFor w.depository [(w.bob, "BOND-B", bBond), (w.alice, "BOND-A", aBond)]
+  submitMustFail (readers w) do settleAs w [cashBatch, bondBatch]
+  -- after the deadline the owner may take a committed allocation back
+  _ <- submit (actAs w.alice <> readAs [adminOf w.bank]) do
+    exerciseCmd aCash AL.Allocation_Withdraw with
+      actors = [w.alice]; extraArgs = ExtraArgs with context = contextWith []; meta = emptyMetadata
+  balance w.bank w.alice "A-001" >>= assertEqD "alice cash released" 8000.0
+  -- and the admin can clean up the rest
+  _ <- submit (actAs (adminOf w.depository) <> readAs [w.bob]) do
+    exerciseCmd bBond AL.Allocation_Cancel with
+      actors = [adminOf w.depository]; extraArgs = ExtraArgs with context = contextWith []; meta = emptyMetadata
+  balance w.depository w.bob "BOND-B" >>= assertEqD "bob bonds released" 20.0
