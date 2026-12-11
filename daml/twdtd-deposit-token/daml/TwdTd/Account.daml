@@ -1,0 +1,180 @@
+module TwdTd.Account where
+
+import DA.Assert (assertWithinDeadline)
+import Splice.Api.Token.HoldingV2 qualified as H
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Holding
+
+-- | Delegation: admin + risk let compliance offer accounts to customers it has verified.
+template OnboardingRole
+  with
+    inst       : InstrumentInfo
+    compliance : Party
+  where
+    signatory inst.admin, inst.riskControl
+    observer  compliance
+    ensure compliance /= inst.admin && compliance /= inst.riskControl
+
+    nonconsuming choice OnboardingRole_OfferAccount : ContractId AccountOpeningOffer
+      with
+        owner         : Party
+        accountId     : Text
+        kycRef        : Text
+        kycValidUntil : Time
+        termsHash     : Text
+        autoAccept    : Bool
+      controller compliance
+      do
+        require "owner must not be a governing party"
+          (owner `notElem` [inst.admin, inst.riskControl, compliance])
+        require "account id must be set and must not be the burn account"
+          (accountId /= "" && accountId /= burnAccountId)
+        require "kycRef and termsHash must be set" (kycRef /= "" && termsHash /= "")
+        assertWithinDeadline "kycValidUntil" kycValidUntil
+        create AccountOpeningOffer with inst; compliance; owner; accountId; kycRef; kycValidUntil; termsHash; autoAccept
+
+template AccountOpeningOffer
+  with
+    inst          : InstrumentInfo
+    compliance    : Party
+    owner         : Party
+    accountId     : Text
+    kycRef        : Text
+    kycValidUntil : Time
+    termsHash     : Text
+    autoAccept    : Bool
+  where
+    signatory inst.admin, inst.riskControl, compliance
+    observer  owner
+
+    choice AccountOpeningOffer_Accept : ContractId AccountAgreement
+      controller owner
+      do
+        assertWithinDeadline "kycValidUntil" kycValidUntil
+        create AccountAgreement with
+          inst; compliance; owner; accountId; kycRef; kycValidUntil; termsHash; autoAccept
+          status = AS_Active
+          statusReason = ""
+
+    choice AccountOpeningOffer_Reject : ()
+      controller owner
+      do pure ()
+
+    choice AccountOpeningOffer_Withdraw : ()
+      controller compliance
+      do pure ()
+
+-- | KYC attestation, auto-accept pre-approval, and the owner's consent for compliance holds.
+-- Movements only fetch it; any change recreates it, so in-flight commands fail closed.
+template AccountAgreement
+  with
+    inst          : InstrumentInfo
+    compliance    : Party
+    owner         : Party
+    accountId     : Text
+    kycRef        : Text
+    kycValidUntil : Time
+    termsHash     : Text
+    autoAccept    : Bool
+    status        : AccountStatus
+    statusReason  : Text
+  where
+    signatory inst.admin, inst.riskControl, compliance, owner
+    observer  inst.supervisors
+    ensure accountId /= "" && accountId /= burnAccountId
+      && owner `notElem` [inst.admin, inst.riskControl, compliance]
+
+    -- The only path that creates a holding; credits a frozen or KYC-expired account fail.
+    nonconsuming choice AccountAgreement_Credit : ContractId DepositHolding
+      with
+        amount : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        requireActive this
+        mkHolding inst owner accountId amount None
+
+    choice AccountAgreement_SetStatus : ContractId AccountAgreement
+      with
+        newStatus : AccountStatus
+        reason    : Text
+      controller compliance
+      do
+        require "a closed account cannot change status" (status /= AS_Closed)
+        require "status unchanged" (newStatus /= status)
+        require "use AccountAgreement_Close to close" (newStatus /= AS_Closed)
+        require "a reason (case reference) is required" (reason /= "")
+        create this with status = newStatus; statusReason = reason
+
+    choice AccountAgreement_RenewKyc : ContractId AccountAgreement
+      with
+        newKycRef        : Text
+        newKycValidUntil : Time
+      controller compliance
+      do
+        require "account is closed" (status /= AS_Closed)
+        require "kycRef must be set" (newKycRef /= "")
+        assertWithinDeadline "newKycValidUntil" newKycValidUntil
+        create this with kycRef = newKycRef; kycValidUntil = newKycValidUntil
+
+    choice AccountAgreement_Close : ContractId AccountAgreement
+      with
+        reason : Text
+      controller inst.admin
+      do
+        require "already closed" (status /= AS_Closed)
+        create this with status = AS_Closed; statusReason = reason
+
+    choice AccountAgreement_SetAutoAccept : ContractId AccountAgreement
+      with
+        newAutoAccept : Bool
+      controller owner
+      do
+        require "unchanged" (newAutoAccept /= autoAccept)
+        create this with autoAccept = newAutoAccept
+
+    -- Works because the owner's signature on this agreement authorizes locking their holdings.
+    nonconsuming choice AccountAgreement_PlaceLegalHold : ContractId DepositHolding
+      with
+        holdingCids : [ContractId H.Holding]
+        amount      : Decimal
+        holdRef     : Text
+      controller compliance
+      do
+        require "hold reference is required" (holdRef /= "")
+        total <- consumeUnlocked inst owner accountId holdingCids
+        _ <- mkChange inst owner accountId total amount
+        mkHolding inst owner accountId amount
+          (Some (mkLock [compliance] None (lockContextLegalHold holdRef)))
+
+    nonconsuming choice AccountAgreement_ReleaseLegalHold : ContractId DepositHolding
+      with
+        heldCid : ContractId DepositHolding
+      controller compliance
+      do
+        h <- consumeLocked inst [compliance] heldCid
+        require "held holding belongs to another account" (h.owner == owner && h.accountId == accountId)
+        mkHolding inst owner accountId h.amount None
+
+requireActive : AccountAgreement -> Update ()
+requireActive ag = do
+  require ("account " <> ag.accountId <> " is not active: " <> show ag.status <> " " <> ag.statusReason)
+    (ag.status == AS_Active)
+  assertWithinDeadline "account KYC validity (kycValidUntil)" ag.kycValidUntil
+
+requireAgreementFor : InstrumentInfo -> Party -> Text -> AccountAgreement -> Update ()
+requireAgreementFor inst owner accountId ag = do
+  require "account agreement is of another instrument" (sameInstrument ag.inst inst)
+  require "account agreement is of another owner" (ag.owner == owner)
+  require "account agreement is of another account" (ag.accountId == accountId)
+
+fetchActiveAgreement : InstrumentInfo -> Party -> Text -> ContractId AccountAgreement -> Update AccountAgreement
+fetchActiveAgreement inst owner accountId cid = do
+  ag <- fetch cid
+  requireAgreementFor inst owner accountId ag
+  requireActive ag
+  pure ag
+
+returnToOwner : InstrumentInfo -> Party -> Text -> Decimal -> Update (ContractId DepositHolding)
+returnToOwner inst owner accountId amount = mkHolding inst owner accountId amount None

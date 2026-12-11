@@ -1,3 +1,10 @@
 packages:
-  - ./deposit-token
-  - ./deposit-token-tests
+  - ./vendor/splice-token-standard/splice-api-token-metadata-v1
+  - ./vendor/splice-token-standard/splice-api-token-holding-v2
+  - ./vendor/splice-token-standard/splice-api-token-transfer-instruction-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-instruction-v2
+  - ./vendor/splice-token-standard/splice-api-token-allocation-request-v2
+  - ./twdtd-deposit-token
+  - ./twdtd-dvp
+  - ./twdtd-tests

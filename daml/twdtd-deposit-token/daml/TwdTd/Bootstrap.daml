@@ -1,0 +1,60 @@
+module TwdTd.Bootstrap where
+
+import Splice.Api.Token.MetadataV1
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Config
+import TwdTd.Account
+import TwdTd.Supply
+import TwdTd.Registry
+
+data InstrumentLaunch = InstrumentLaunch with
+    registryCid   : ContractId TokenRegistry
+    stateCid      : ContractId InstrumentState
+    supplyCid     : ContractId SupplyControl
+    shardCids     : [ContractId SupplyShard]
+    onboardingCid : ContractId OnboardingRole
+  deriving (Eq, Show)
+
+-- | Admin proposes, riskControl accepts: the whole instrument is created in one transaction.
+template InstrumentProposal
+  with
+    inst                 : InstrumentInfo
+    meta                 : Metadata
+    pauser               : Party
+    compliance           : Party
+    limits               : Limits
+    supplyCap            : Decimal
+    collateralAccountRef : Text
+    shardLimits          : [Decimal]
+  where
+    signatory inst.admin
+    observer  inst.riskControl
+
+    choice InstrumentProposal_Accept : InstrumentLaunch
+      controller inst.riskControl
+      do
+        require "at least one supply shard" (not (null shardLimits))
+        registryCid <- create TokenRegistry with inst; meta
+        stateCid <- create InstrumentState with inst; pauser; paused = False; pauseReason = ""; limits
+        control0 <- create SupplyControl with
+          inst; supplyCap; collateralAccountRef; shardCount = 0; allocatedLimit = 0.0
+        (supplyCid, shardCids) <- addShards control0 shardLimits []
+        onboardingCid <- create OnboardingRole with inst; compliance
+        pure InstrumentLaunch with registryCid; stateCid; supplyCid; shardCids; onboardingCid
+
+    choice InstrumentProposal_Reject : ()
+      controller inst.riskControl
+      do pure ()
+
+    choice InstrumentProposal_Withdraw : ()
+      controller inst.admin
+      do pure ()
+
+addShards : ContractId SupplyControl -> [Decimal] -> [ContractId SupplyShard]
+  -> Update (ContractId SupplyControl, [ContractId SupplyShard])
+addShards control [] acc = pure (control, reverse acc)
+addShards control (limit :: rest) acc = do
+  (control', shard) <- exercise control SupplyControl_AddShard with limit
+  addShards control' rest (shard :: acc)

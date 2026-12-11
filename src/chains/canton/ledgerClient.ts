@@ -1,10 +1,4 @@
-/**
- * Minimal client for the Canton JSON Ledger API v2 (Canton 3.x).
- * Only the endpoints the relayer, watcher and chain reader need:
- *   POST /v2/commands/submit-and-wait-for-transaction
- *   POST /v2/state/active-contracts
- *   GET  /v2/state/ledger-end
- */
+/** Minimal client for the Canton JSON Ledger API v2 (Canton 3.x). */
 
 export type TokenProvider = () => Promise<string | undefined>;
 
@@ -29,7 +23,24 @@ export interface CreateCommand {
   CreateCommand: { templateId: string; createArguments: Record<string, unknown> };
 }
 
-export type LedgerCommand = ExerciseCommand | CreateCommand;
+export interface CreateAndExerciseCommand {
+  CreateAndExerciseCommand: { templateId: string; createArguments: Record<string, unknown>; choice: string; choiceArgument: Record<string, unknown> };
+}
+
+export type LedgerCommand = ExerciseCommand | CreateCommand | CreateAndExerciseCommand;
+
+/** A contract the submitter cannot see, attached to the command (explicit disclosure). */
+export interface DisclosedContract {
+  templateId: string;
+  contractId: string;
+  createdEventBlob: string;
+  synchronizerId: string;
+}
+
+export interface InterfaceView {
+  interfaceId: string;
+  viewValue?: any;
+}
 
 export interface CreatedEvent {
   contractId: string;
@@ -37,6 +48,17 @@ export interface CreatedEvent {
   createArgument: any;
   signatories: string[];
   observers?: string[];
+  createdEventBlob?: string;
+  interfaceViews?: InterfaceView[];
+  /** Set by activeContracts: where the contract is assigned (needed to disclose it). */
+  synchronizerId?: string;
+}
+
+export interface ContractQuery {
+  /** Template id, or interface id when `byInterface` is set (package-name form `#pkg:Module:Entity`). */
+  id: string;
+  byInterface?: boolean;
+  withBlob?: boolean;
 }
 
 export interface LedgerTransaction {
@@ -71,6 +93,7 @@ export class LedgerClient {
     actAs: string[];
     readAs?: string[];
     commands: LedgerCommand[];
+    disclosedContracts?: DisclosedContract[];
   }): Promise<LedgerTransaction> {
     const body = {
       commands: {
@@ -79,6 +102,7 @@ export class LedgerClient {
         userId: this.config.userId,
         actAs: params.actAs,
         readAs: params.readAs ?? [],
+        disclosedContracts: params.disclosedContracts ?? [],
         ...(this.config.synchronizerId ? { synchronizerId: this.config.synchronizerId } : {}),
       },
     };
@@ -91,28 +115,23 @@ export class LedgerClient {
     return Number(res.offset);
   }
 
-  /** Active contracts of one template visible to `party`, at the current ledger end. */
-  async activeContracts(party: string, templateId: string): Promise<CreatedEvent[]> {
+  /** Active contracts of one template (or interface) visible to `party`, at the current ledger end. */
+  async activeContracts(party: string, query: string | ContractQuery): Promise<CreatedEvent[]> {
+    const q: ContractQuery = typeof query === "string" ? { id: query } : query;
     const offset = await this.ledgerEnd();
     if (offset === 0) return [];
+    const identifierFilter = q.byInterface
+      ? { InterfaceFilter: { value: { interfaceId: q.id, includeInterfaceView: true, includeCreatedEventBlob: !!q.withBlob } } }
+      : { TemplateFilter: { value: { templateId: q.id, includeCreatedEventBlob: !!q.withBlob } } };
     const body = {
-      eventFormat: {
-        filtersByParty: {
-          [party]: {
-            cumulative: [
-              { identifierFilter: { TemplateFilter: { value: { templateId, includeCreatedEventBlob: false } } } },
-            ],
-          },
-        },
-        verbose: false,
-      },
+      eventFormat: { filtersByParty: { [party]: { cumulative: [{ identifierFilter }] } }, verbose: false },
       activeAtOffset: offset,
     };
     const rows = (await this.request("POST", "/v2/state/active-contracts", body)) as any[];
     const out: CreatedEvent[] = [];
     for (const row of rows ?? []) {
-      const created = row?.contractEntry?.JsActiveContract?.createdEvent;
-      if (created) out.push(created as CreatedEvent);
+      const active = row?.contractEntry?.JsActiveContract;
+      if (active?.createdEvent) out.push({ ...active.createdEvent, synchronizerId: active.synchronizerId } as CreatedEvent);
     }
     return out;
   }

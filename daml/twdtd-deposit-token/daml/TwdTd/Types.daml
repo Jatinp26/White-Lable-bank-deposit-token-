@@ -1,0 +1,91 @@
+module TwdTd.Types where
+
+-- | Carried by every value-bearing contract; riskControl co-signs, so the issuer key alone never
+-- creates value.
+data InstrumentInfo = InstrumentInfo with
+    admin       : Party
+    riskControl : Party
+    id          : Text
+    decimals    : Int
+    supervisors : [Party]
+  deriving (Eq, Show)
+
+sameInstrument : InstrumentInfo -> InstrumentInfo -> Bool
+-- Supervisors are excluded: they can change while older contracts keep their list.
+sameInstrument a b = a.admin == b.admin && a.riskControl == b.riskControl && a.id == b.id
+
+data AccountStatus
+  = AS_Active
+  | AS_Frozen
+  | AS_Suspended
+  | AS_Closed
+  deriving (Eq, Show)
+
+data InstructionKind
+  = IK_TransferToHolder
+  | IK_Redemption
+  deriving (Eq, Show)
+
+data InstructionStatus
+  = IS_Pending
+  -- | redemption payout started; the sender can no longer withdraw
+  | IS_Earmarked
+  deriving (Eq, Show)
+
+data ReceiptKind
+  = RK_Mint
+  | RK_Redemption
+  | RK_Transfer
+  deriving (Eq, Show)
+
+-- | Namespace of all context and metadata keys. Set it with scripts/rename.sh.
+keyPrefix : Text
+keyPrefix = "twdtd.demobank.tw/"
+
+ctxInstrumentState : Text
+ctxInstrumentState = keyPrefix <> "instrument-state"
+
+ctxSenderAccount : Text
+ctxSenderAccount = keyPrefix <> "sender-account"
+
+ctxReceiverAccount : Text
+ctxReceiverAccount = keyPrefix <> "receiver-account"
+
+ctxSupplyShard : Text
+ctxSupplyShard = keyPrefix <> "supply-shard"
+
+-- | Per-account key, for choices touching several accounts (batch settlement).
+ctxAccountOf : Party -> Text -> Text
+ctxAccountOf owner accountId = keyPrefix <> "account/" <> partyToText owner <> "/" <> accountId
+
+metaCoreBankingRef : Text
+metaCoreBankingRef = keyPrefix <> "core-banking-ref"
+
+metaInstructionId : Text
+metaInstructionId = keyPrefix <> "instruction-id"
+
+metaInstructionStatus : Text
+metaInstructionStatus = keyPrefix <> "instruction-status"
+
+metaReason : Text
+metaReason = keyPrefix <> "reason"
+
+actionEarmark : Text
+actionEarmark = keyPrefix <> "earmark"
+
+-- | A transfer to Account{owner = None, provider = Some admin, id = burnAccountId} is a
+-- redemption request.
+burnAccountId : Text
+burnAccountId = "burn"
+
+lockContextTransfer : Text
+lockContextTransfer = "pending transfer"
+
+lockContextRedemption : Text
+lockContextRedemption = "pending redemption"
+
+lockContextAllocation : Text -> Text
+lockContextAllocation settlementId = "allocation for settlement " <> settlementId
+
+lockContextLegalHold : Text -> Text
+lockContextLegalHold holdRef = "legal hold " <> holdRef

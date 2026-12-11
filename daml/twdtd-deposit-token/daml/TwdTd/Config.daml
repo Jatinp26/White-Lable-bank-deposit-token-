@@ -1,0 +1,85 @@
+module TwdTd.Config where
+
+import DA.Time (RelTime, days, hours)
+
+import Splice.Api.Token.MetadataV1
+
+import TwdTd.Types
+import TwdTd.Util
+
+data Limits = Limits with
+    maxTransferTtl    : RelTime
+    maxAllocationTtl  : RelTime
+    receiptRetention  : RelTime
+  deriving (Eq, Show)
+
+defaultLimits : Limits
+defaultLimits = Limits with
+  maxTransferTtl = days 7
+  maxAllocationTtl = days 30
+  receiptRetention = days 400
+
+-- | Kill switch and limits. Movements only fetch it, so it is never a contention point.
+template InstrumentState
+  with
+    inst        : InstrumentInfo
+    pauser      : Party
+    paused      : Bool
+    pauseReason : Text
+    limits      : Limits
+  where
+    signatory inst.admin, inst.riskControl
+    observer  pauser, inst.supervisors
+    ensure pauser /= inst.admin && pauser /= inst.riskControl
+      && limits.maxTransferTtl > hours 0
+      && limits.maxAllocationTtl > hours 0
+      && limits.receiptRetention >= hours 0
+      && (paused || pauseReason == "")
+
+    choice InstrumentState_Pause : ContractId InstrumentState
+      with
+        reason : Text
+      controller pauser
+      do
+        require "already paused" (not paused)
+        require "pause reason must be given" (reason /= "")
+        create this with paused = True; pauseReason = reason
+
+    -- Pausing takes one key, resuming takes two.
+    choice InstrumentState_Unpause : ContractId InstrumentState
+      controller inst.admin, inst.riskControl
+      do
+        require "not paused" paused
+        create this with paused = False; pauseReason = ""
+
+    choice InstrumentState_SetLimits : ContractId InstrumentState
+      with
+        newLimits : Limits
+      controller inst.admin, inst.riskControl
+      do create this with limits = newLimits
+
+    choice InstrumentState_SetPauser : ContractId InstrumentState
+      with
+        newPauser : Party
+      controller inst.admin, inst.riskControl
+      do create this with pauser = newPauser
+
+fetchInstrumentState : InstrumentInfo -> ChoiceContext -> Update InstrumentState
+fetchInstrumentState inst ctx = do
+  cid <- getContextCid ctxInstrumentState ctx
+  st <- fetch (cid : ContractId InstrumentState)
+  require "instrument state belongs to another instrument" (sameInstrument st.inst inst)
+  pure st
+
+fetchLiveState : InstrumentInfo -> ChoiceContext -> Update InstrumentState
+fetchLiveState inst ctx = do
+  st <- fetchInstrumentState inst ctx
+  require ("instrument is paused: " <> st.pauseReason) (not st.paused)
+  pure st
+
+fetchLiveStateCid : InstrumentInfo -> ContractId InstrumentState -> Update InstrumentState
+fetchLiveStateCid inst cid = do
+  st <- fetch cid
+  require "instrument state belongs to another instrument" (sameInstrument st.inst inst)
+  require ("instrument is paused: " <> st.pauseReason) (not st.paused)
+  pure st

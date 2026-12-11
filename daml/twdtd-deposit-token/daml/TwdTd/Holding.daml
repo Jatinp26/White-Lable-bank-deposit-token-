@@ -1,0 +1,103 @@
+module TwdTd.Holding
+  ( DepositHolding(..)
+  , mkHolding
+  , mkLock
+  , isLockedBy
+  , consumeUnlocked
+  , consumeLocked
+  , mkChange
+  , toHoldingCids
+  ) where
+
+import DA.Optional (isNone)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+
+import TwdTd.Types
+import TwdTd.Util
+
+-- | Signed by admin, risk and owner: no bank key alone can create or move it, and the owner
+-- cannot burn it.
+template DepositHolding
+  with
+    inst      : InstrumentInfo
+    owner     : Party
+    accountId : Text
+    amount    : Decimal
+    lock      : Optional H.Lock
+  where
+    signatory inst.admin, inst.riskControl, owner
+    observer  inst.supervisors, optional [] (.holders) lock
+    ensure amount > 0.0
+      && owner /= inst.admin
+      && owner /= inst.riskControl
+      && accountId /= ""
+      && optional True (\l -> not (null l.holders) && allDistinct l.holders) lock
+
+    interface instance H.Holding for DepositHolding where
+      view = H.HoldingView with
+        account = H.Account with
+          owner = Some owner
+          provider = None
+          id = accountId
+        instrumentId = H.InstrumentId with
+          admin = inst.admin
+          id = inst.id
+        amount
+        lock
+        meta = emptyMetadata
+
+mkHolding : InstrumentInfo -> Party -> Text -> Decimal -> Optional H.Lock -> Update (ContractId DepositHolding)
+mkHolding inst owner accountId amount lock = do
+  require ("amount must be a positive multiple of 10^-" <> show inst.decimals) (validAmount inst.decimals amount)
+  create DepositHolding with inst; owner; accountId; amount; lock
+
+mkLock : [Party] -> Optional Time -> Text -> H.Lock
+mkLock holders expiresAt context = H.Lock with
+  holders
+  expiresAt
+  expiresAfter = None
+  context = Some context
+
+isLockedBy : [Party] -> DepositHolding -> Bool
+isLockedBy holders h = case h.lock of
+  Some l -> sameParties l.holders holders
+  None -> False
+
+-- | Archives every input, so a replayed or concurrent transfer with the same inputs conflicts.
+consumeUnlocked : InstrumentInfo -> Party -> Text -> [ContractId H.Holding] -> Update Decimal
+consumeUnlocked inst owner accountId cids = do
+  require "at least one input holding is required" (not (null cids))
+  require "input holdings must be distinct" (allDistinct cids)
+  amounts <- forA cids $ \icid -> do
+    let cid = fromInterfaceContractId @DepositHolding icid
+    h <- fetch cid
+    require "input holding is of another instrument" (sameInstrument h.inst inst)
+    require "input holding is owned by another party" (h.owner == owner)
+    require "input holding is in another account" (h.accountId == accountId)
+    require "input holding is locked" (isNone h.lock)
+    archive cid
+    pure h.amount
+  pure (sumDecimal amounts)
+
+consumeLocked : InstrumentInfo -> [Party] -> ContractId DepositHolding -> Update DepositHolding
+consumeLocked inst holders cid = do
+  h <- fetch cid
+  require "locked holding is of another instrument" (sameInstrument h.inst inst)
+  require "holding is not locked by the expected parties" (isLockedBy holders h)
+  archive cid
+  pure h
+
+mkChange : InstrumentInfo -> Party -> Text -> Decimal -> Decimal -> Update [ContractId H.Holding]
+mkChange inst owner accountId total spent = do
+  require ("insufficient funds: inputs " <> show total <> " < required " <> show spent) (total >= spent)
+  let change = total - spent
+  if change > 0.0
+    then do
+      cid <- mkHolding inst owner accountId change None
+      pure [toInterfaceContractId cid]
+    else pure []
+
+toHoldingCids : [ContractId DepositHolding] -> [ContractId H.Holding]
+toHoldingCids = map toInterfaceContractId

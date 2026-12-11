@@ -1,0 +1,38 @@
+module TwdTd.Test.Disclosure where
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import TwdTd.Test.Setup
+import TwdTd.Test.RegistryApi
+
+-- | Pays and accepts with each party's own key plus the registry API answer, no readAs.
+-- The same command without the disclosures is rejected.
+test_wallet_transfer_with_explicit_disclosure : Script ()
+test_wallet_transfer_with_explicit_disclosure = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.alice "A-001" 0 1000.0 "disclosure-1"
+
+  inputs <- unlockedCids b w.alice "A-001"
+  transfer <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 250.0 inputs
+  api <- transferFactoryApi b w.alice "A-001" (Some (w.bob, "B-001"))
+  submitMustFail w.alice do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer; actors = [w.alice]
+      extraArgs = ExtraArgs with context = api.context; meta = emptyMetadata
+
+  r <- walletTransfer b w.alice "A-001" (w.bob, "B-001") 250.0
+  instr <- pendingCid r
+
+  acc <- acceptContextApi b instr
+  res <- submit (actAs w.bob <> discloseMany acc.disclosures) do
+    exerciseCmd instr TI.TransferInstruction_Accept with
+      actors = [w.bob]
+      extraArgs = ExtraArgs with context = acc.context; meta = emptyMetadata
+  expectCompleted res
+
+  balance b w.alice "A-001" >>= assertEqD "alice" 750.0
+  balance b w.bob "B-001" >>= assertEqD "bob" 250.0

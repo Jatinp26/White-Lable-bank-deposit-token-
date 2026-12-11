@@ -54,7 +54,7 @@
 | Slither 0.11.6 | 本機執行（solc 0.8.20，via-IR）：0 High／0 Medium，7 項 Low／Info（見 I-2、L-3）。已加入兩個 repo 的 CI，Medium 以上即失敗 |
 | forge test | 本環境網路政策無法下載 Foundry，改由 CI 執行；multichain 原本 CI 沒有 Solidity job，已新增。新增 8 個測試：上限、贖回不受上限影響、未註冊資產、暫停、長效簽章、forwarder 撤銷、兩段式 admin、移除簽章者 |
 | Mythril | 未執行：需原生 solc 與 z3，本環境無法下載。建議在本機或 CI 補跑 |
-| Daml build／test | 本環境無法下載 dpm，由 CI 執行；新增凍結覆蓋鎖定、贖回不受上限影響兩個測試 |
+| Daml build／test | 改寫後（第六節）以 dpm（SDK 3.5.2）建置並執行 23 個 Daml Script 測試，全數通過；CI 亦執行 |
 | TypeScript | multichain jest 54／54 通過；white-label vitest 56／56 通過（新增簽章、角色、逾時圈存測試） |
 
 ## 五、後續設計變更（H-4、M-3）上線注意事項
@@ -63,3 +63,22 @@
 - **已部署的合約**：由現任 admin 先呼叫 `setGuardian`，再 `setAdmin(timelock)`，最後任何人呼叫 `timelock.acceptAdminOf(合約地址)` 完成移交。
 - **Canton**：配置一個 `RiskControl` party，**不可**授予 relayer 的 Ledger API 使用者。建立 IssuerConfig、SupplyState、開戶提案，以及調整上限，都需要 issuer 和 riskControl 共同提交。正式環境建議把它放在風控自己的 participant 或使用者底下。
 - **資料相容性**：Daml 模板新增欄位，屬於不相容的升級。既有帳本須重新部署 DAR 並遷移合約；PoC 環境直接重建即可。
+
+## 六、Daml 重構：Canton 代幣標準 V2（CIP-0056／CIP-0112）
+
+原 `daml/deposit-token`（`Account`／`Holding`／`SupplyState`／`KycApproval`）已由 `daml/twdtd-deposit-token` 取代，設計說明見 [CANTON-TOKEN-STANDARD.md](CANTON-TOKEN-STANDARD.md)。與本報告 Daml 相關項目的對應：
+
+| 項目 | 重構後處理 |
+|---|---|
+| H-2、H-2b（Canton 路徑未驗章、未分權） | relayer 送出前仍以 `verifyCsi` 驗章與驗角色；另外鑄造改為鏈上四眼：`MintRequest`（issuer）須由 riskControl 以**另一個** Ledger API user 核准，relayer 使用者不具 riskControl 權限 |
+| M-1（凍結可被繞過） | 改為帳戶層凍結：`AccountAgreement` 狀態變更會重建合約，進行中的指令一律失敗（fail closed）；法律扣押以 `AccountAgreement_PlaceLegalHold` 鎖定給 compliance，持有人無法解除 |
+| M-2（上限擋贖回、regulator 一致性） | 上限只在 `SupplyShard_Issue` 檢查；贖回走 `SupplyShard_Retire` 不受上限影響；supervisors 由 `InstrumentInfo` 帶入每張合約 |
+| M-3（上限只是 issuer 自我約束） | 每張 `DepositHolding` 由 admin、riskControl、owner 三方簽署；上限由 `SupplyControl`／`SupplyShard` 管理且需雙鑰；issuer 無法單獨建立持有或改上限 |
+| 持有人可單獨銷毀（原 `Account_Debit`） | 已移除；贖回為 `TokenRegistry_Redeem`（持有人＋銀行共同簽署）或代幣標準兩階段贖回（轉入 burn 帳戶 → earmark → 完成） |
+| KYC 只檢查收款方 | 轉出方與收款方的 `AccountAgreement` 皆須為有效狀態且 KYC 未到期，accept 與結算時再檢查一次 |
+| `readAs issuer` | 改為 explicit disclosure＋choice context，持有人可在其他 participant 或為外部 party |
+| SupplyState 單一熱點、收據永久留存 | 分片上限（`SupplyShard`）；收據有保留期限可歸檔 |
+| 未符合代幣標準 | 實作 HoldingV2、TransferInstructionV2、AllocationV2、AllocationInstructionV2；DvP 以 AllocationRequestV2 跨 registry 原子結算 |
+
+驗證：23 個 Daml Script 測試（含 39 項必須失敗的檢查）、TypeScript 單元測試，以及對 Canton 3.5 LocalNet（私有 synchronizer）的端對端測試。仍待第三方 Daml 稽核。
+

@@ -1,0 +1,71 @@
+module TwdTd.Issuance where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Time (addRelTime)
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Config
+import TwdTd.Holding
+import TwdTd.Account
+import TwdTd.Supply
+import TwdTd.Receipt
+
+data MintResult = MintResult with
+    holdingCid : ContractId DepositHolding
+    shardCid   : ContractId SupplyShard
+    receiptCid : ContractId SettlementReceipt
+  deriving (Eq, Show)
+
+-- | Maker-checker: admin proposes (signs nothing of value), riskControl approves.
+-- Idempotency on instructionId / coreBankingRef is enforced by the maker service (no contract
+-- keys).
+template MintRequest
+  with
+    inst           : InstrumentInfo
+    owner          : Party
+    accountId      : Text
+    amount         : Decimal
+    instructionId  : Text
+    coreBankingRef : Text
+    expiresAt      : Time
+  where
+    signatory inst.admin
+    observer  inst.riskControl, inst.supervisors
+    ensure validAmount inst.decimals amount
+      && instructionId /= ""
+      && coreBankingRef /= ""
+      && owner /= inst.admin && owner /= inst.riskControl
+
+    choice MintRequest_Approve : MintResult
+      with
+        stateCid     : ContractId InstrumentState
+        shardCid     : ContractId SupplyShard
+        agreementCid : ContractId AccountAgreement
+      controller inst.riskControl
+      do
+        assertWithinDeadline "mint request expiresAt" expiresAt
+        st <- fetchLiveStateCid inst stateCid
+        shard <- fetch shardCid
+        require "supply shard belongs to another instrument" (sameInstrument shard.inst inst)
+        _ <- fetchActiveAgreement inst owner accountId agreementCid
+        newShardCid <- exercise shardCid SupplyShard_Issue with amount
+        holdingCid <- exercise agreementCid AccountAgreement_Credit with amount
+        receiptCid <- create SettlementReceipt with
+          inst; kind = RK_Mint; instructionId; owner; accountId; amount; coreBankingRef
+          retainUntil = addRelTime expiresAt st.limits.receiptRetention
+        pure MintResult with holdingCid; shardCid = newShardCid; receiptCid
+
+    choice MintRequest_Reject : ()
+      with
+        reason : Text
+      controller inst.riskControl
+      do require "a reason is required" (reason /= "")
+
+    choice MintRequest_Withdraw : ()
+      controller inst.admin
+      do pure ()
+
+    choice MintRequest_Expire : ()
+      controller inst.admin
+      do assertDeadlineExceeded "mint request expiresAt" expiresAt
