@@ -1,0 +1,68 @@
+module TwdTd.Util where
+
+import DA.List (dedup, sort)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+
+require : Text -> Bool -> Update ()
+require = assertMsg
+
+requireEq : (Eq a, Show a) => Text -> a -> a -> Update ()
+requireEq what expected actual =
+  assertMsg (what <> ": expected " <> show expected <> ", got " <> show actual) (expected == actual)
+
+sameParties : [Party] -> [Party] -> Bool
+sameParties a b = dedup (sort a) == dedup (sort b)
+
+requireActors : Text -> [Party] -> [Party] -> Update ()
+requireActors what expected actors =
+  assertMsg (what <> ": actors must be exactly " <> show expected <> ", got " <> show actors)
+    (not (null actors) && sameParties expected actors)
+
+allDistinct : Eq a => [a] -> Bool
+allDistinct [] = True
+allDistinct (x :: xs) = x `notElem` xs && allDistinct xs
+
+uniqueOrd : Ord a => [a] -> Bool
+uniqueOrd xs = length (dedup xs) == length xs
+
+sumDecimal : [Decimal] -> Decimal
+sumDecimal = foldl (+) 0.0
+
+-- | True when the amount has no more than `decimals` fractional digits.
+isWholeUnits : Int -> Decimal -> Bool
+isWholeUnits decimals amount =
+  let scaled = amount * (10.0 ^ decimals)
+  in intToDecimal (truncate scaled) == scaled
+
+validAmount : Int -> Decimal -> Bool
+validAmount decimals amount = amount > 0.0 && isWholeUnits decimals amount
+
+-- | The coerced id is safe: fetching it as the wrong template fails the transaction.
+lookupContextCid : Text -> ChoiceContext -> Optional (ContractId t)
+lookupContextCid key ctx = case TextMap.lookup key ctx.values of
+  Some (AV_ContractId cid) -> Some (coerceContractId cid)
+  _ -> None
+
+getContextCid : Text -> ChoiceContext -> Update (ContractId t)
+getContextCid key ctx = case lookupContextCid key ctx of
+  Some cid -> pure cid
+  None -> abort ("missing choice-context entry " <> key)
+
+contextWith : [(Text, AnyValue)] -> ChoiceContext
+contextWith entries = ChoiceContext with values = TextMap.fromList entries
+
+contextCid : Text -> ContractId t -> (Text, AnyValue)
+contextCid key cid = (key, AV_ContractId (coerceContractId cid))
+
+lookupMeta : Text -> Metadata -> Optional Text
+lookupMeta key meta = TextMap.lookup key meta.values
+
+requireMeta : Text -> Metadata -> Update Text
+requireMeta key meta = case lookupMeta key meta of
+  Some v | v /= "" -> pure v
+  _ -> abort ("missing metadata entry " <> key)
+
+metaWith : [(Text, Text)] -> Metadata
+metaWith entries = Metadata with values = TextMap.fromList entries

@@ -53,10 +53,18 @@ export interface AppConfig {
   canton: {
     mode: "sim" | "live";
     ledgerUrl?: string;
+    /** Relayer user: actAs the issuer and the custody wallets. */
     userId: string;
     token?: string;
+    /** Risk-control user (four-eyes on mint): actAs riskControl only. */
+    riskUserId: string;
+    riskToken?: string;
+    /** Defaults to ledgerUrl; point it at risk control's own participant in production. */
+    riskLedgerUrl?: string;
     packageName: string;
     symbol: string;
+    instrumentId: string;
+    keyPrefix: string;
     parties?: Record<string, string>;
   };
 }
@@ -178,10 +186,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     canton: {
       mode: cantonMode,
       ledgerUrl: env.CANTON_LEDGER_URL,
-      userId: env.CANTON_USER_ID || "demo-bank-relayer",
+      userId: env.CANTON_USER_ID || "twdtd-relayer",
       token: env.CANTON_TOKEN || undefined,
-      packageName: env.CANTON_PACKAGE_NAME || "deposit-token",
+      riskUserId: env.CANTON_RISK_USER_ID || "twdtd-risk",
+      riskToken: env.CANTON_RISK_TOKEN || undefined,
+      riskLedgerUrl: env.CANTON_RISK_LEDGER_URL || undefined,
+      packageName: env.CANTON_PACKAGE_NAME || "twdtd-deposit-token",
       symbol: env.CANTON_SYMBOL || "TWDTD",
+      instrumentId: env.CANTON_INSTRUMENT_ID || "TWD-TD",
+      keyPrefix: env.CANTON_KEY_PREFIX || "twdtd.demobank.tw/",
       parties: readJson(env.CANTON_PARTIES_FILE),
     },
   };

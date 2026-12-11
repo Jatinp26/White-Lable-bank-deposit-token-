@@ -1,0 +1,91 @@
+module TwdTd.Test.BankOps where
+
+import Daml.Script
+import DA.Time (addRelTime, hours)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import TwdTd.Types
+import TwdTd.Util (contextWith, contextCid, metaWith)
+import TwdTd.Registry
+import TwdTd.Receipt
+import TwdTd.Config
+
+import TwdTd.Test.Setup
+
+-- | Flows the bank's relayer runs: tagged transfers (receipt = idempotency proof) and co-signed redemption.
+taggedTransfer : Bank -> Party -> Text -> Party -> Text -> Decimal -> Text -> Script TI.TransferInstructionResult
+taggedTransfer b sender senderAcct receiver receiverAcct amount iid = do
+  inputs <- unlockedCids b sender senderAcct
+  t <- mkTransfer b (holderAccount sender senderAcct) (holderAccount receiver receiverAcct) amount inputs
+  ctx <- transferContext b sender senderAcct (Some (receiver, receiverAcct))
+  submit (actAs sender <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t with meta = metaWith [(metaInstructionId, iid)]
+      actors = [sender]
+      extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+
+redeemCmd : Bank -> Party -> Text -> Decimal -> Text -> Script (Commands RedeemResult)
+redeemCmd b owner acct amount iid = do
+  inputs <- unlockedCids b owner acct
+  st <- getStateCid b
+  ag <- agreementOf b owner acct
+  sc <- getShardCid b 0
+  now <- getTime
+  pure $ exerciseCmd b.launch.registryCid TokenRegistry_Redeem with
+    owner; accountId = acct; inputHoldingCids = inputs; amount
+    instructionId = iid; coreBankingRef = "CBS-" <> iid
+    executeBefore = addRelTime now (hours 1)
+    extraArgs = ExtraArgs with
+      context = contextWith [contextCid ctxInstrumentState st, contextCid ctxSenderAccount ag, contextCid ctxSupplyShard sc]
+      meta = emptyMetadata
+
+receiptsFor : Bank -> Text -> Script [SettlementReceipt]
+receiptsFor b iid = do
+  rs <- query @SettlementReceipt (adminOf b)
+  pure [r | (_, r) <- rs, r.instructionId == iid]
+
+test_tagged_transfer_leaves_a_receipt : Script ()
+test_tagged_transfer_leaves_a_receipt = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.bob "B-001" 0 500.0 "m1"
+  r <- taggedTransfer b w.bob "B-001" w.alice "A-001" 120.0 "ins-1"
+  expectCompleted r
+  [rc] <- receiptsFor b "ins-1"
+  assertMsg "transfer receipt" (rc.kind == RK_Transfer && rc.amount == 120.0 && rc.owner == w.bob)
+  pending <- taggedTransfer b w.alice "A-001" w.bob "B-001" 20.0 "ins-2"
+  instr <- pendingCid pending
+  [] <- receiptsFor b "ins-2"
+  st <- getStateCid b
+  aAg <- agreementOf b w.alice "A-001"
+  bAg <- agreementOf b w.bob "B-001"
+  done <- submit (actAs w.bob <> readAs [adminOf b, w.alice]) do
+    exerciseCmd instr TI.TransferInstruction_Accept with
+      actors = [w.bob]
+      extraArgs = ExtraArgs with
+        context = contextWith [contextCid ctxInstrumentState st, contextCid ctxSenderAccount aAg, contextCid ctxReceiverAccount bAg]
+        meta = emptyMetadata
+  expectCompleted done
+  [rc2] <- receiptsFor b "ins-2"
+  assertMsg "receipt on accept" (rc2.kind == RK_Transfer && rc2.amount == 20.0)
+
+test_cosigned_redemption : Script ()
+test_cosigned_redemption = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.alice "A-001" 0 1000.0 "m1"
+  cmd <- redeemCmd b w.alice "A-001" 300.0 "red-1"
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) cmd
+  submitMustFail (actAs (adminOf b) <> readAs [w.alice]) cmd
+  res <- submit (actAs [w.alice, adminOf b]) cmd
+  Some rc <- queryContractId w.regulator res.receiptCid
+  assertMsg "redemption receipt" (rc.kind == RK_Redemption && rc.coreBankingRef == "CBS-red-1")
+  outstandingSupply b >>= assertEqD "supply retired" 700.0
+  balance b w.alice "A-001" >>= assertEqD "change returned" 700.0
+  submitMustFail (actAs [w.alice, adminOf b]) cmd
+  st <- getStateCid b
+  _ <- submit b.pauser do exerciseCmd st InstrumentState_Pause with reason = "incident"
+  cmd2 <- redeemCmd b w.alice "A-001" 100.0 "red-2"
+  submitMustFail (actAs [w.alice, adminOf b]) cmd2

@@ -19,7 +19,12 @@ configMapGenerator:
     literals:
       - CANTON_MODE=live
       - CANTON_LEDGER_URL=https://canton-participant.twdtd-ledger.svc:7575
-      - CANTON_USER_ID=demo-bank-relayer
+      - CANTON_USER_ID=twdtd-relayer
+      # Four-eyes mint: risk control approves under its own Ledger API user, ideally on its own participant.
+      - CANTON_RISK_USER_ID=twdtd-risk
+      - CANTON_RISK_LEDGER_URL=https://canton-risk-participant.twdtd-ledger.svc:7575
+      - CANTON_PACKAGE_NAME=twdtd-deposit-token
+      - CANTON_INSTRUMENT_ID=TWD-TD
       - CANTON_PARTIES_FILE=/etc/twdtd/parties.json
       - BESU_MODE=live
       - BESU_RPC_URL=https://besu-rpc.twdtd-ledger.svc:8545

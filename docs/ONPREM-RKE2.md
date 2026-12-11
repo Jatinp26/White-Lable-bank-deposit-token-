@@ -106,7 +106,7 @@ curl -sk https://twdtd-demo.bank.internal/api/health
 1. 金鑰在行內 HSM（Thales Luna、Entrust nShield、Utimaco 等）產生，不可匯出，曲線 secp256k1。
 2. 實作 `src/chains/signer.ts` 的 `InstructionSigner` 介面（取代 `LocalKeySigner`）：對 EIP-712 digest 呼叫 HSM（PKCS#11 或 KMIP），回傳 r/s/v；與 GCP Cloud KMS 版共用同一介面。
 3. PKCS#11 函式庫無法放進 distroless 映像時，改為 sidecar 簽章服務（mTLS、只接受 digest、限本 Pod 呼叫）。
-4. 同一把銀行金鑰同時簽 Besu 與 Canton 的 CSI；Canton 端由節點託管的 party 驗證 CSI 簽章（見 ARCHITECTURE.md）。
+4. 同一把銀行金鑰同時簽 Besu 與 Canton 的 CSI；Canton 無法驗 EIP-712，由 relayer 送出前驗證；鑄造另需風控 Ledger API user 在鏈上核准（見 CANTON-TOKEN-STANDARD.md）。
 5. Besu relayer 金鑰（`BESU_RELAYER_KEY`）只付 gas、無簽發權限，可先放 Vault，之後同樣移入 HSM。
 
 Vault + External Secrets 範例：
@@ -127,7 +127,7 @@ spec:
 
 | 元件 | 建議位置 | 備註 |
 |---|---|---|
-| Canton participant + 私有 synchronizer | 命名空間 `twdtd-ledger`（或獨立 VM） | 銀行間私有 synchronizer；party 為節點託管（node-hosted）；participant 後端用 PostgreSQL |
+| Canton participant + 私有 synchronizer | 命名空間 `twdtd-ledger`（或獨立 VM） | 銀行間私有 synchronizer；party 為節點託管（node-hosted）；participant 後端用 PostgreSQL；上傳 `twdtd-deposit-token`、`twdtd-dvp` DAR；風控 party 建議由獨立 participant 託管（`CANTON_RISK_LEDGER_URL`） |
 | Besu（QBFT，≥4 validators） | `twdtd-ledger` 的 StatefulSet 或 VM | 只開 RPC 給控制台；P2P 走行內網段 |
 | Ledger ID 對照 | ConfigMap `twdtd-ledger-ids` | `parties.json`（錢包 → Canton party）、`wallets-besu.json`（錢包 → 地址） |
 | 控制台狀態 | 目前在記憶體 | 正式前需把營運狀態與稽核軌跡改存 PostgreSQL（行內 HA），才能多副本、重啟不遺失 |

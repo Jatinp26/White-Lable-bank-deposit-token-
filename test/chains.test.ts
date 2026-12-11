@@ -61,54 +61,76 @@ describe("Besu simulator (SettlementConsumer semantics)", () => {
   });
 });
 
-describe("Canton simulator (DepositToken semantics)", () => {
-  const mk = (actAs = [issuer, hqC, brC]) =>
-    new SimCantonAdapter({ profile: cp, issuerParty: issuer, relayerActAs: new Set(actAs), accounts: new Set([hqC, brC]), kyc: new Set([hqC, brC]), supplyCap: 1_000n, signerRoles: signerRoles([[signer.address(), ROLE_ALL]]) });
+describe("Canton simulator (TWD-TD Token Standard registry semantics)", () => {
+  const risk = simCantonParty("DemoBankRiskControl");
+  const T = 10n ** 18n;
+  const mk = (o: { actAs?: string[]; riskActAs?: string[]; roles?: number } = {}) =>
+    new SimCantonAdapter({
+      profile: cp, issuerParty: issuer, riskParty: risk,
+      relayerActAs: new Set(o.actAs ?? [issuer, hqC, brC]), riskActAs: new Set(o.riskActAs ?? [risk]),
+      accounts: new Set([hqC, brC]), supplyCap: 1_000n * T, shardCount: 2,
+      signerRoles: signerRoles([[signer.address(), o.roles ?? ROLE_ALL]]),
+    });
+  const sign = (intent: any, from: string | undefined, to: string | undefined, amt: bigint) =>
+    buildSignedInstruction({ profile: cp, intent, from, to, amountRaw: amt, reference: { amt: String(amt), n: Math.random() } }, signer);
 
-  it("mints, transfers with change (UTXO) and burns", async () => {
+  it("mints, transfers with change (UTXO) and redeems", async () => {
     const c = mk();
-    const s = (intent: any, from: string | undefined, to: string | undefined, amt: bigint) =>
-      buildSignedInstruction({ profile: cp, intent, from, to, amountRaw: amt, reference: { amt: String(amt) } }, signer).then((i) => c.submit(i));
-    await s(INTENT.MINT_ONLY, undefined, hqC, 120n);
-    await s(INTENT.BURN_AND_MINT, hqC, brC, 100n);
-    expect(await c.balanceOf(hqC)).toBe(20n);
+    await c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 120n * T));
+    await c.submit(await sign(INTENT.BURN_AND_MINT, hqC, brC, 100n * T));
+    expect(await c.balanceOf(hqC)).toBe(20n * T);
     expect(c.holdingCount(hqC)).toBe(1);
-    await s(INTENT.BURN_ONLY, brC, undefined, 60n);
-    expect(await c.totalSupply()).toBe(60n);
+    await c.submit(await sign(INTENT.BURN_ONLY, brC, undefined, 60n * T));
+    expect(await c.totalSupply()).toBe(60n * T);
   });
 
-  it("enforces supplyCap, actAs rights and onboarding", async () => {
-    const c = mk([issuer, hqC]);
-    const sign = (intent: any, from: string | undefined, to: string | undefined, amt: bigint) =>
-      buildSignedInstruction({ profile: cp, intent, from, to, amountRaw: amt, reference: {} }, signer);
-    await expect(c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 2_000n))).rejects.toThrow(/supplyCap/);
-    await c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 10n));
-    await expect(c.submit(await sign(INTENT.BURN_AND_MINT, hqC, brC, 5n))).rejects.toThrow(/PERMISSION_DENIED/);
-    await expect(c.submit(await sign(INTENT.MINT_ONLY, undefined, simCantonParty("DemoBranchSouth"), 1n))).rejects.toThrow(/NOT_FOUND/);
+  it("mint is four-eyes: the relayer user alone cannot mint without the risk-control user", async () => {
+    const c = mk({ riskActAs: [] });
+    await expect(c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 1n * T))).rejects.toThrow(/risk-control user may not actAs/);
+    expect(await c.totalSupply()).toBe(0n);
+  });
+
+  it("enforces the per-shard cap, actAs rights, KYC on both sides and the instrument precision", async () => {
+    const c = mk({ actAs: [issuer, hqC] });
+    await expect(c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 600n * T))).rejects.toThrow(/supply cap/);
+    await c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 10n * T));
+    await expect(c.submit(await sign(INTENT.BURN_AND_MINT, brC, hqC, 1n * T))).rejects.toThrow(/PERMISSION_DENIED/);
+    await expect(c.submit(await sign(INTENT.BURN_AND_MINT, hqC, simCantonParty("DemoBranchSouth"), 1n * T))).rejects.toThrow(/NOT_FOUND/);
+    await expect(c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, T / 1000n))).rejects.toThrow(/smallest unit/);
+  });
+
+  it("freeze and pause fail closed", async () => {
+    const c = mk();
+    await c.submit(await sign(INTENT.MINT_ONLY, undefined, hqC, 50n * T));
+    c.freeze(brC, "AML case 7");
+    await expect(c.submit(await sign(INTENT.BURN_AND_MINT, hqC, brC, 1n * T))).rejects.toThrow(/AS_Frozen/);
+    c.unfreeze(brC);
+    c.pause("SOC incident");
+    await expect(c.submit(await sign(INTENT.BURN_AND_MINT, hqC, brC, 1n * T))).rejects.toThrow(/paused/);
+    c.unpause();
+    await c.submit(await sign(INTENT.BURN_AND_MINT, hqC, brC, 1n * T));
+    expect(await c.balanceOf(brC)).toBe(1n * T);
   });
 
   it("rejects native ids that do not match the signed CSI", async () => {
     const c = mk();
-    const i = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 1n, reference: {} }, signer);
+    const i = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: T, reference: {} }, signer);
     await expect(c.submit({ ...i, native: { ...i.native, to: brC } })).rejects.toThrow(/does not match/);
   });
 
   it("rejects a CSI signed by a key that is not a bank key, or edited after signing", async () => {
     const c = mk();
     const stranger = new LocalKeySigner("0x" + "77".repeat(32));
-    const forged = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 1n, reference: {} }, stranger);
+    const forged = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: T, reference: {} }, stranger);
     await expect(c.submit(forged)).rejects.toThrow(/not authorized for intent 0/);
-    const good = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 1n, reference: {} }, signer);
-    await expect(c.submit({ ...good, csi: { ...good.csi, amount: 999n } })).rejects.toThrow(/instructionId/);
+    const good = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: T, reference: {} }, signer);
+    await expect(c.submit({ ...good, csi: { ...good.csi, amount: 999n * T } })).rejects.toThrow(/instructionId/);
     expect(await c.totalSupply()).toBe(0n);
   });
 
   it("enforces per-intent signer roles (redeem-only key cannot mint)", async () => {
-    const c = new SimCantonAdapter({
-      profile: cp, issuerParty: issuer, relayerActAs: new Set([issuer, hqC, brC]), accounts: new Set([hqC, brC]), kyc: new Set([hqC, brC]),
-      supplyCap: 1_000n, signerRoles: signerRoles([[signer.address(), 1 << INTENT.BURN_ONLY]]),
-    });
-    const mint = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 1n, reference: {} }, signer);
+    const c = mk({ roles: 1 << INTENT.BURN_ONLY });
+    const mint = await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: T, reference: {} }, signer);
     await expect(c.submit(mint)).rejects.toThrow(/not authorized for intent 0/);
   });
 });
@@ -116,10 +138,11 @@ describe("Canton simulator (DepositToken semantics)", () => {
 describe("Chain Router", () => {
   it("dispatches on the CSI chain field", async () => {
     const besu = new SimBesuAdapter(bp, new Map([[signer.address(), ROLE_ALL]]));
-    const canton = new SimCantonAdapter({ profile: cp, issuerParty: issuer, relayerActAs: new Set([issuer]), accounts: new Set([hqC]), kyc: new Set(), supplyCap: 10n ** 30n, signerRoles: signerRoles([[signer.address(), ROLE_ALL]]) });
+    const risk = simCantonParty("DemoBankRiskControl");
+    const canton = new SimCantonAdapter({ profile: cp, issuerParty: issuer, riskParty: risk, relayerActAs: new Set([issuer]), riskActAs: new Set([risk]), accounts: new Set([hqC]), supplyCap: 10n ** 30n, signerRoles: signerRoles([[signer.address(), ROLE_ALL]]) });
     const router = new ChainRouter({ BESU: { adapter: besu, profile: bp }, CANTON: { adapter: canton, profile: cp } });
-    await router.submit(await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 7n, reference: {} }, signer));
-    expect(await canton.totalSupply()).toBe(7n);
+    await router.submit(await buildSignedInstruction({ profile: cp, intent: INTENT.MINT_ONLY, to: hqC, amountRaw: 7n * 10n ** 18n, reference: {} }, signer));
+    expect(await canton.totalSupply()).toBe(7n * 10n ** 18n);
     expect(await besu.totalSupply()).toBe(0n);
   });
 });

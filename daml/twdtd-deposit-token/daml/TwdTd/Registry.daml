@@ -1,0 +1,316 @@
+module TwdTd.Registry where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Optional (isNone, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, subTime)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+import Splice.Api.Token.AllocationV2 qualified as AL
+import Splice.Api.Token.AllocationInstructionV2 qualified as AI
+
+import TwdTd.Types
+import TwdTd.Util
+import TwdTd.Config
+import TwdTd.Holding
+import TwdTd.Account
+import TwdTd.TransferInstruction
+import TwdTd.Allocation
+import TwdTd.Supply
+import TwdTd.Receipt
+
+data RedeemResult = RedeemResult with
+    receiptCid       : ContractId SettlementReceipt
+    senderChangeCids : [ContractId H.Holding]
+  deriving (Eq, Show)
+
+-- | Implements the three Token Standard V2 factories. Wallets are not stakeholders: they get this
+-- contract and the choice context as explicit disclosures from the registry API.
+template TokenRegistry
+  with
+    inst : InstrumentInfo
+    meta : Metadata
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure inst.id /= ""
+      && inst.decimals >= 0 && inst.decimals <= 10
+      && inst.admin /= inst.riskControl
+      && inst.admin `notElem` inst.supervisors
+      && inst.riskControl `notElem` inst.supervisors
+
+    interface instance TI.TransferFactory for TokenRegistry where
+      view = TI.TransferFactoryView with admin = inst.admin; meta
+      transferFactory_transferImpl _self arg = transferImpl this arg
+      transferFactory_publicFetchImpl _self _arg = pure (view (toInterface @TI.TransferFactory this))
+      transferFactory_transferExtraObservers _arg = observer this
+
+    interface instance AI.AllocationFactory for TokenRegistry where
+      view = AI.AllocationFactoryView with admin = inst.admin; meta
+      allocationFactory_allocateImpl _self arg = allocateImpl this arg
+      allocationFactory_publicFetchImpl _self _arg = pure (view (toInterface @AI.AllocationFactory this))
+      allocationFactory_allocateExtraObservers _arg = observer this
+
+    interface instance AL.SettlementFactory for TokenRegistry where
+      view = AL.SettlementFactoryView with admin = inst.admin; meta
+      settlementFactory_settleBatchImpl _self arg = settleBatchImpl this arg
+      settlementFactory_publicFetchImpl _self _arg = pure (view (toInterface @AL.SettlementFactory this))
+      settlementFactory_settleBatchExtraObservers _arg = observer this
+
+    -- | Bank-orchestrated redemption in one transaction: needs both the owner's and the bank's signature.
+    nonconsuming choice TokenRegistry_Redeem : RedeemResult
+      with
+        owner            : Party
+        accountId        : Text
+        inputHoldingCids : [ContractId H.Holding]
+        amount           : Decimal
+        instructionId    : Text
+        coreBankingRef   : Text
+        executeBefore    : Time
+        extraArgs        : ExtraArgs
+      controller owner, inst.admin
+      do redeemImpl this owner accountId inputHoldingCids amount instructionId coreBankingRef executeBefore extraArgs
+
+instrumentIdOf : InstrumentInfo -> H.InstrumentId
+instrumentIdOf inst = H.InstrumentId with admin = inst.admin; id = inst.id
+
+isBurnAccount : InstrumentInfo -> H.Account -> Bool
+isBurnAccount inst acct =
+  isNone acct.owner && acct.provider == Some inst.admin && acct.id == burnAccountId
+
+holderOf : Text -> H.Account -> Update Party
+holderOf what acct = do
+  require (what <> ": accounts with a provider are not supported") (isNone acct.provider)
+  case acct.owner of
+    Some p -> pure p
+    None -> abort (what <> ": account must have an owner")
+
+-- | Outcome: burn account -> redemption request, same account -> merge/split,
+-- receiver auto-accepts -> direct credit, otherwise -> pending offer.
+transferImpl : TokenRegistry -> TI.TransferFactory_Transfer -> Update TI.TransferInstructionResult
+transferImpl reg arg = do
+  let inst = reg.inst
+      tr = arg.transfer
+      ctx = arg.extraArgs.context
+  st <- fetchLiveState inst ctx
+  requireEq "transfer.instrumentId" (instrumentIdOf inst) tr.instrumentId
+  sender <- holderOf "transfer.sender" tr.sender
+  requireActors "TransferFactory_Transfer" [sender] arg.actors
+  require ("transfer amount must be a positive multiple of 10^-" <> show inst.decimals)
+    (validAmount inst.decimals tr.amount)
+  assertDeadlineExceeded "transfer.requestedAt" tr.requestedAt
+  assertWithinDeadline "transfer.executeBefore" tr.executeBefore
+  require "transfer.executeBefore is too far after requestedAt"
+    (subTime tr.executeBefore tr.requestedAt <= st.limits.maxTransferTtl)
+
+  senderAgCid <- getContextCid ctxSenderAccount ctx
+  _ <- fetchActiveAgreement inst sender tr.sender.id senderAgCid
+
+  total <- consumeUnlocked inst sender tr.sender.id tr.inputHoldingCids
+  senderChangeCids <- mkChange inst sender tr.sender.id total tr.amount
+
+  if isBurnAccount inst tr.receiver
+    then do
+      locked <- mkHolding inst sender tr.sender.id tr.amount
+        (Some (mkLock [inst.admin] (Some tr.executeBefore) lockContextRedemption))
+      instrCid <- create DepositTransferInstruction with
+        inst; transfer = tr; sender
+        kind = IK_Redemption; status = IS_Pending
+        senderAccountId = tr.sender.id
+        receiver = None; receiverAccountId = burnAccountId
+        lockedHoldingCid = locked
+        coreBankingRef = ""
+        originalCid = None
+      pure TI.TransferInstructionResult with
+        output = TI.TransferInstructionResult_Pending with
+          transferInstructionCid = toInterfaceContractId instrCid
+        senderChangeCids
+        meta = emptyMetadata
+    else do
+      receiver <- holderOf "transfer.receiver" tr.receiver
+      if receiver == sender && tr.receiver.id == tr.sender.id
+        then do
+          cid <- mkHolding inst sender tr.sender.id tr.amount None
+          pure TI.TransferInstructionResult with
+            output = TI.TransferInstructionResult_Completed with
+              receiverHoldingCids = [toInterfaceContractId cid]
+            senderChangeCids
+            meta = emptyMetadata
+        else do
+          receiverAgCid <- getContextCid ctxReceiverAccount ctx
+          receiverAg <- fetchActiveAgreement inst receiver tr.receiver.id receiverAgCid
+          if receiverAg.autoAccept
+            then do
+              cid <- exercise receiverAgCid AccountAgreement_Credit with amount = tr.amount
+              recordTransfer inst st tr sender
+              pure TI.TransferInstructionResult with
+                output = TI.TransferInstructionResult_Completed with
+                  receiverHoldingCids = [toInterfaceContractId cid]
+                senderChangeCids
+                meta = emptyMetadata
+            else do
+              locked <- mkHolding inst sender tr.sender.id tr.amount
+                (Some (mkLock [inst.admin] (Some tr.executeBefore) lockContextTransfer))
+              instrCid <- create DepositTransferInstruction with
+                inst; transfer = tr; sender
+                kind = IK_TransferToHolder; status = IS_Pending
+                senderAccountId = tr.sender.id
+                receiver = Some receiver; receiverAccountId = tr.receiver.id
+                lockedHoldingCid = locked
+                coreBankingRef = ""
+                originalCid = None
+              pure TI.TransferInstructionResult with
+                output = TI.TransferInstructionResult_Pending with
+                  transferInstructionCid = toInterfaceContractId instrCid
+                senderChangeCids
+                meta = emptyMetadata
+
+allocateImpl : TokenRegistry -> AI.AllocationFactory_Allocate -> Update AI.AllocationInstructionResult
+allocateImpl reg arg = do
+  let inst = reg.inst
+      spec = arg.allocation
+      settlement = arg.settlement
+      ctx = arg.extraArgs.context
+  st <- fetchLiveState inst ctx
+  requireEq "allocation.admin" inst.admin spec.admin
+  owner <- holderOf "allocation.authorizer" spec.authorizer
+  requireActors "AllocationFactory_Allocate" [owner] arg.actors
+  require "iterated settlement (nextIterationFunding) is not supported by this registry"
+    (isNone spec.nextIterationFunding)
+  deadline <- case spec.settlementDeadline of
+    Some d -> pure d
+    None -> abort "this registry requires a settlementDeadline"
+  assertDeadlineExceeded "requestedAt" arg.requestedAt
+  assertWithinDeadline "allocation.settlementDeadline" deadline
+  require "settlementDeadline is too far after requestedAt"
+    (subTime deadline arg.requestedAt <= st.limits.maxAllocationTtl)
+  require "settlement id is required" (settlement.id /= "")
+  require "settlement needs distinct executors"
+    (not (null settlement.executors) && allDistinct settlement.executors)
+  require "allocation must authorize at least one leg side" (not (null spec.transferLegSides))
+  forA_ spec.transferLegSides $ \s -> do
+    requireEq "transfer leg instrument" inst.id s.instrumentId
+    require ("leg amount must be a positive multiple of 10^-" <> show inst.decimals)
+      (validAmount inst.decimals s.amount)
+    require "the other side must be an owned account" (isSome s.otherside.owner)
+    require "the other side must be a different account" (s.otherside /= spec.authorizer)
+  require "each (transferLegId, side) may appear once"
+    (uniqueOrd (map (\s -> (s.transferLegId, s.side)) spec.transferLegSides))
+
+  agCid <- getContextCid ctxSenderAccount ctx
+  _ <- fetchActiveAgreement inst owner spec.authorizer.id agCid
+
+  -- Only the net outflow is locked; a pure receiver gets its inputs back untouched.
+  let funding = max 0.0 (negate (allocationNet spec))
+  (lockedHoldingCid, change) <-
+    if funding > 0.0
+      then do
+        total <- consumeUnlocked inst owner spec.authorizer.id arg.inputHoldingCids
+        change <- mkChange inst owner spec.authorizer.id total funding
+        locked <- mkHolding inst owner spec.authorizer.id funding
+          (Some (mkLock [inst.admin] (Some deadline) (lockContextAllocation settlement.id)))
+        pure (Some locked, change)
+      else
+        pure (None, arg.inputHoldingCids)
+
+  allocCid <- create DepositAllocation with
+    inst; owner; settlement
+    allocation = spec
+    lockedHoldingCid
+    lockedAmount = funding
+    createdAt = arg.requestedAt
+  pure AI.AllocationInstructionResult with
+    output = AI.AllocationInstructionResult_Completed with
+      allocationCid = toInterfaceContractId allocCid
+    authorizerChangeCids = TextMap.fromList [(inst.id, change)]
+    meta = emptyMetadata
+
+-- | One side of one leg, so a batch can be compared with its allocations as a multiset.
+data LegSideKey = LegSideKey with
+    legId      : Text
+    side       : AL.TransferSide
+    account    : H.Account
+    otherside  : H.Account
+    amount     : Decimal
+  deriving (Eq, Ord, Show)
+
+requiredSides : AL.TransferLeg -> [LegSideKey]
+requiredSides l =
+  [ LegSideKey with legId = l.transferLegId; side = AL.SenderSide; account = l.sender; otherside = l.receiver; amount = l.amount
+  , LegSideKey with legId = l.transferLegId; side = AL.ReceiverSide; account = l.receiver; otherside = l.sender; amount = l.amount
+  ]
+
+authorizedSides : DepositAllocation -> [LegSideKey]
+authorizedSides a =
+  [ LegSideKey with
+      legId = s.transferLegId; side = s.side
+      account = a.allocation.authorizer; otherside = s.otherside; amount = s.amount
+  | s <- a.allocation.transferLegSides ]
+
+settleBatchImpl : TokenRegistry -> AL.SettlementFactory_SettleBatch -> Update AL.SettlementFactory_SettleBatchResult
+settleBatchImpl reg arg = do
+  let inst = reg.inst
+      settlement = arg.settlement
+      legs = arg.transferLegs
+  _ <- fetchLiveState inst arg.extraArgs.context
+  requireActors "SettlementFactory_SettleBatch" settlement.executors arg.actors
+  require "at least one transfer leg is required" (not (null legs))
+  require "transfer leg ids must be unique" (uniqueOrd (map (.transferLegId) legs))
+  forA_ legs $ \l -> do
+    requireEq "transfer leg instrument" inst.id l.instrumentId
+    require "leg amount must be positive" (l.amount > 0.0)
+    require "leg sender and receiver must be owned, distinct accounts"
+      (isSome l.sender.owner && isSome l.receiver.owner && l.sender /= l.receiver)
+  require "allocations must be distinct" (allDistinct (map (.allocationCid) arg.allocations))
+
+  allocs <- forA arg.allocations $ \fa -> do
+    require "iterated settlement is not supported"
+      (null fa.extraTransferLegSides && isNone fa.nextIterationFunding)
+    found <- fetchFromInterface @DepositAllocation fa.allocationCid
+    case found of
+      None -> abort "allocation was not created by this registry implementation"
+      Some (_, a) -> do
+        require "allocation belongs to another instrument" (sameInstrument a.inst inst)
+        requireEq "allocation settlement" settlement a.settlement
+        pure a
+
+  -- Every side of every leg authorized exactly once, and nothing created or destroyed.
+  require "allocations must authorize exactly the transfer legs (both sides, once each)"
+    (sort (concatMap authorizedSides allocs) == sort (concatMap requiredSides legs))
+  require "batch must conserve value"
+    (sumDecimal (map (\a -> allocationNet a.allocation) allocs) == 0.0)
+
+  results <- forA arg.allocations $ \fa ->
+    exercise fa.allocationCid AL.Allocation_Settle with
+      actors = inst.admin :: inst.riskControl :: settlement.executors
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs = arg.extraArgs
+  pure AL.SettlementFactory_SettleBatchResult with
+    allocationSettleResults = results
+    meta = emptyMetadata
+
+redeemImpl : TokenRegistry -> Party -> Text -> [ContractId H.Holding] -> Decimal -> Text -> Text -> Time -> ExtraArgs -> Update RedeemResult
+redeemImpl reg owner accountId inputs amount instructionId coreBankingRef executeBefore extraArgs = do
+  let inst = reg.inst
+      ctx = extraArgs.context
+  st <- fetchLiveState inst ctx
+  assertWithinDeadline "executeBefore" executeBefore
+  require ("redeem amount must be a positive multiple of 10^-" <> show inst.decimals) (validAmount inst.decimals amount)
+  require "instructionId and coreBankingRef are required" (instructionId /= "" && coreBankingRef /= "")
+  agCid <- getContextCid ctxSenderAccount ctx
+  _ <- fetchActiveAgreement inst owner accountId agCid
+  total <- consumeUnlocked inst owner accountId inputs
+  change <- mkChange inst owner accountId total amount
+  shardCid <- getContextCid ctxSupplyShard ctx
+  shard <- fetch (shardCid : ContractId SupplyShard)
+  require "supply shard belongs to another instrument" (sameInstrument shard.inst inst)
+  _ <- exercise shardCid SupplyShard_Retire with amount
+  receiptCid <- create SettlementReceipt with
+    inst; kind = RK_Redemption; instructionId; owner; accountId; amount; coreBankingRef
+    retainUntil = addRelTime executeBefore st.limits.receiptRetention
+  pure RedeemResult with receiptCid; senderChangeCids = change

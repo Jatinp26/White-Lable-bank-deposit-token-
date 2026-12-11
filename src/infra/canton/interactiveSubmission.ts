@@ -1,24 +1,17 @@
-import type { AssetId, LedgerIntent, PartyRef } from "../../ports/intent.js";
+import { toMinor, type AssetId, type LedgerIntent, type PartyRef } from "../../ports/intent.js";
 import {
   AccountSpec, AdapterHealth, AssetSpec, FinalityEvent, LedgerDescriptor, LedgerEvent, LedgerPort, LedgerRefusal,
   NativeAccountRef, NativeAssetRef, Signature, SubmitReceipt, UnsignedPayload,
 } from "../../ports/ledger.js";
-import type { CreatedEvent } from "../../chains/canton/ledgerClient.js";
+import type { DisclosedContract } from "../../chains/canton/ledgerClient.js";
+import { fromDamlDecimal, toDamlDecimal } from "../../chains/canton/decimal.js";
+import { RegistryReader, TwdTdPlanner } from "../../chains/canton/registry.js";
 
 /**
- * D-3 (approved): Canton external parties via JSON Ledger API v2 interactive
- * submission. The participant prepares the transaction, the key pillar signs
- * the prepared-transaction hash with the party's own Ed25519 key (T1 key for
- * the issuer), and the participant executes it. The participant's Ledger API
- * user never holds actAs rights for the issuer, so a compromised relayer /
- * participant user cannot move tokens (replaces the CSI EIP-712 check of the
- * legacy CantonLiveAdapter).
- *
- *   POST /v2/interactive-submission/prepare
- *   POST /v2/interactive-submission/execute
- *
- * Reference: docs.canton.network, JSON Ledger API reference and
- * "external signing of transactions" deep dive (Canton 3.x).
+ * D-3: Canton external parties via JSON Ledger API v2 interactive submission
+ * (/v2/interactive-submission/prepare, /execute). Every actAs party signs the
+ * prepared-transaction hash with its own Ed25519 key held by the custody pillar;
+ * no Ledger API user holds actAs rights for the issuer or risk control.
  */
 
 export type TokenProvider = () => Promise<string | undefined>;
@@ -35,7 +28,7 @@ export interface PrepareRequest {
   commandId: string;
   commands: unknown[];
   actAs: string[];
-  readAs?: string[];
+  disclosedContracts?: DisclosedContract[];
 }
 
 export interface PrepareResponse {
@@ -71,14 +64,26 @@ export class InteractiveSubmissionClient {
     this.fetchImpl = cfg.fetchImpl ?? fetch;
   }
 
+  /** prepare needs a synchronizer: configured, else the disclosed contracts', else the one the first actAs party is connected to. */
+  private async synchronizerFor(r: PrepareRequest): Promise<string> {
+    const known = this.cfg.synchronizerId ?? r.disclosedContracts?.[0]?.synchronizerId;
+    if (known) return known;
+    const res = await this.request("GET", `/v2/state/connected-synchronizers?party=${encodeURIComponent(r.actAs[0])}`);
+    const id = res?.connectedSynchronizers?.[0]?.synchronizerId;
+    if (!id) throw new InteractiveSubmissionError(`no synchronizer connected for ${r.actAs[0]}`, 502, res);
+    return id;
+  }
+
   async prepare(r: PrepareRequest): Promise<PrepareResponse> {
+    const synchronizerId = await this.synchronizerFor(r);
     const res = await this.post("/v2/interactive-submission/prepare", {
       userId: this.cfg.userId,
       commandId: r.commandId,
       commands: r.commands,
       actAs: r.actAs,
-      readAs: r.readAs ?? [],
-      ...(this.cfg.synchronizerId ? { synchronizerId: this.cfg.synchronizerId } : {}),
+      readAs: [],
+      disclosedContracts: r.disclosedContracts ?? [],
+      synchronizerId,
       verboseHashing: false,
       packageIdSelectionPreference: [],
     });
@@ -141,30 +146,15 @@ export class InteractiveSubmissionClient {
   }
 }
 
-/** Read side the adapter needs (active-contract lookups). Implemented over LedgerClient.activeContracts. */
-export interface CantonContracts {
-  issuerConfig(): Promise<CreatedEvent>;
-  supplyState(): Promise<CreatedEvent>;
-  account(owner: string): Promise<CreatedEvent>;
-  kyc(subject: string): Promise<CreatedEvent>;
-  /** Unlocked holdings covering `amount` (Daml decimal string). */
-  selectHoldings(owner: string, amount: string): Promise<string[]>;
-  balance(owner: string): Promise<string>;
-  totalSupply(): Promise<string>;
-  receipt(instructionId: string): Promise<CreatedEvent | undefined>;
-}
-
 export interface CantonExternalConfig {
   ledgerId: string;
   client: InteractiveSubmissionClient;
-  contracts: CantonContracts;
-  packageName: string;
-  /** External issuer party (`issuer::<fingerprint>`); its key is the T1m/T1r key in custody. */
-  issuerParty: string;
+  /** The issuer's registry view (choice contexts + disclosures). */
+  registry: RegistryReader;
   asset: AssetId;
   /** PartyRef (platform name) → Canton external party id. */
   parties: Record<PartyRef, string>;
-  /** Canton party id → custody keyRef of its external signing key. */
+  /** Canton party id → custody keyRef of its external signing key (issuer, riskControl, wallets). */
   keyRefs: Record<string, string>;
   ttlMs?: number;
   clock?: () => Date;
@@ -179,28 +169,30 @@ interface Pending {
 }
 
 const DAML_SCALE = 10;
+const toDaml = (amount: string, scale: number) => toDamlDecimal(toMinor(amount, scale) * 10n ** BigInt(18 - scale));
 const b64ToHex = (b: string) => Buffer.from(b, "base64").toString("hex");
 
 /**
- * LedgerPort over Canton interactive submission (TOKEN_BASIC + ALLOWLIST via
- * KycApproval). MINT/BURN/TRANSFER only; ATOMIC and CONTRACT_CALL are refused
- * with CAPABILITY_MISSING until the Daml escrow/swap templates exist (PLANNED
- * in src/assets/specs.ts). Event streaming is R2 (update stream).
+ * LedgerPort over the TWD-TD Token Standard registry with external signing. MINT/BURN/TRANSFER;
+ * ATOMIC (allocations + SettleBatch, daml/twdtd-dvp) and CONTRACT_CALL are refused with
+ * CAPABILITY_MISSING until wired. Event streaming is R2 (update stream).
  */
 export class CantonExternalAdapter implements LedgerPort {
   private readonly pending = new Map<string, Pending>();
   private readonly status = new Map<string, FinalityEvent[]>();
   private readonly clock: () => Date;
+  private readonly planner: TwdTdPlanner;
 
   constructor(private readonly cfg: CantonExternalConfig) {
     this.clock = cfg.clock ?? (() => new Date());
+    this.planner = new TwdTdPlanner(cfg.registry, this.clock);
   }
 
   describe(): LedgerDescriptor {
     return {
       ledgerId: this.cfg.ledgerId,
       family: "CANTON",
-      network: "Canton (JSON Ledger API v2, interactive submission)",
+      network: "Canton Token Standard V2 (JSON Ledger API v2, interactive submission)",
       capabilities: ["TOKEN_BASIC", "ALLOWLIST_ONCHAIN", "PRIVACY_SUBTX"],
       finality: { model: "IMMEDIATE", typicalSec: 2 },
       signAlgos: ["ED25519"],
@@ -209,26 +201,23 @@ export class CantonExternalAdapter implements LedgerPort {
 
   async bindAsset(spec: AssetSpec): Promise<NativeAssetRef> {
     if (spec.asset !== this.cfg.asset) throw new LedgerRefusal("UNKNOWN_ASSET", `${spec.asset} is not bound on ${this.cfg.ledgerId}`);
-    const cfg = await this.cfg.contracts.issuerConfig();
-    return { asset: spec.asset, ledgerId: this.cfg.ledgerId, nativeId: cfg.contractId };
+    const factory = await this.cfg.registry.factory();
+    return { asset: spec.asset, ledgerId: this.cfg.ledgerId, nativeId: factory.contractId };
   }
 
   async openAccount(spec: AccountSpec, asset?: AssetId): Promise<NativeAccountRef> {
     // External parties are allocated with their own key during onboarding
     // (topology transaction signed by the party key); here we only resolve.
     const party = this.party(spec.party);
-    const acct = await this.cfg.contracts.account(party);
-    return { party: spec.party, asset, nativeId: acct.contractId };
+    const ag = await this.cfg.registry.agreement(party);
+    if (!ag) throw new LedgerRefusal("NOT_ALLOWLISTED", `no account agreement (KYC) for ${spec.party}`);
+    return { party: spec.party, asset, nativeId: ag.contractId };
   }
 
   private party(ref: PartyRef): string {
     const p = this.cfg.parties[ref];
     if (!p) throw new LedgerRefusal("UNKNOWN_ACCOUNT", `no Canton party for ${ref}`);
     return p;
-  }
-
-  private tid(module: "Core" | "Compliance", entity: string) {
-    return `#${this.cfg.packageName}:DepositToken.${module}:${entity}`;
   }
 
   async prepare(intent: LedgerIntent): Promise<UnsignedPayload> {
@@ -239,47 +228,19 @@ export class CantonExternalAdapter implements LedgerPort {
     const leg = intent.legs[0];
     if ((leg.asset ?? intent.asset) !== this.cfg.asset) throw new LedgerRefusal("UNKNOWN_ASSET", `${intent.asset} not on ${this.cfg.ledgerId}`);
     if (leg.scale > DAML_SCALE) throw new LedgerRefusal("INVALID_INTENT", "scale exceeds Daml Numeric 10");
-    const amount = leg.amount;
+    const amount = toDaml(leg.amount, leg.scale);
     const id = intent.intentId;
-    const c = this.cfg.contracts;
-    let actAs: string[];
-    let readAs: string[] = [];
-    let command: unknown;
-    if (intent.type === "MINT") {
-      const owner = this.party(leg.to!);
-      const [config, supply, account] = await Promise.all([c.issuerConfig(), c.supplyState(), c.account(owner)]);
-      actAs = [this.cfg.issuerParty];
-      command = exercise(this.tid("Core", "Account"), account.contractId, "Account_Credit", {
-        amount, supplyCid: supply.contractId, configCid: config.contractId, instructionId: id,
-      });
-    } else if (intent.type === "BURN") {
-      const owner = this.party(leg.from!);
-      const [config, supply, account, holdingCids] = await Promise.all([
-        c.issuerConfig(), c.supplyState(), c.account(owner), c.selectHoldings(owner, amount),
-      ]);
-      actAs = [owner];
-      readAs = [this.cfg.issuerParty];
-      command = exercise(this.tid("Core", "Account"), account.contractId, "Account_Debit", {
-        holdingCids, amount, supplyCid: supply.contractId, configCid: config.contractId, instructionId: id,
-      });
-    } else {
-      const sender = this.party(leg.from!);
-      const recipient = this.party(leg.to!);
-      const [sa, ra, kyc, holdingCids] = await Promise.all([
-        c.account(sender), c.account(recipient), c.kyc(recipient), c.selectHoldings(sender, amount),
-      ]);
-      actAs = [sender, recipient];
-      readAs = [this.cfg.issuerParty];
-      command = exercise(this.tid("Core", "Account"), sa.contractId, "Account_TransferTo", {
-        recipient, recipientAccountCid: ra.contractId, kycCid: kyc.contractId, holdingCids, amount, instructionId: id,
-      });
-    }
+    const plan =
+      intent.type === "MINT" ? await this.planner.mintCreateAndApprove(this.party(leg.to!), amount, id)
+      : intent.type === "BURN" ? await this.planner.redeem(this.party(leg.from!), amount, id)
+      : await this.planner.transfer(this.party(leg.from!), this.party(leg.to!), amount, id);
+    const actAs = plan.actAs;
     const signerKeyRefs = actAs.map((p) => {
       const k = this.cfg.keyRefs[p];
       if (!k) throw new LedgerRefusal("ROLE_MISSING", `no external key for ${p}`);
       return k;
     });
-    const prepared = await this.cfg.client.prepare({ commandId: id, commands: [command], actAs, readAs });
+    const prepared = await this.cfg.client.prepare({ commandId: id, commands: plan.commands, actAs, disclosedContracts: plan.disclosed });
     const now = this.clock();
     const payload: UnsignedPayload = {
       payloadId: `cx-${id}`,
@@ -338,7 +299,7 @@ export class CantonExternalAdapter implements LedgerPort {
     }
     const polls = this.cfg.maxPolls ?? 30;
     for (let i = 0; i < polls; i++) {
-      const r = await this.cfg.contracts.receipt(intentId);
+      const r = await this.cfg.registry.receipt(intentId);
       if (r) {
         yield { intentId, state: "FINAL", ledgerRef: r.contractId, at: this.clock().toISOString() };
         return;
@@ -350,16 +311,18 @@ export class CantonExternalAdapter implements LedgerPort {
   }
 
   async balanceOf(party: PartyRef): Promise<string> {
-    return this.cfg.contracts.balance(this.party(party));
+    const rows = await this.cfg.registry.holdings(this.party(party));
+    return damlString(rows.reduce((a, h) => a + fromDamlDecimal(h.amount), 0n));
   }
 
   async supplyOf(asset: AssetId): Promise<string> {
     if (asset !== this.cfg.asset) throw new LedgerRefusal("UNKNOWN_ASSET", asset);
-    return this.cfg.contracts.totalSupply();
+    const shards = await this.cfg.registry.shards();
+    return damlString(shards.reduce((a, s) => a + fromDamlDecimal(s.createArgument.issued), 0n));
   }
 
   async isExecuted(intentId: string): Promise<boolean> {
-    return (await this.cfg.contracts.receipt(intentId)) !== undefined;
+    return (await this.cfg.registry.receipt(intentId)) !== undefined;
   }
 
   // eslint-disable-next-line require-yield
@@ -377,14 +340,15 @@ export class CantonExternalAdapter implements LedgerPort {
   }
 }
 
-function exercise(templateId: string, contractId: string, choice: string, choiceArgument: Record<string, unknown>) {
-  return { ExerciseCommand: { templateId, contractId, choice, choiceArgument } };
+function damlString(raw: bigint): string {
+  return raw === 0n ? "0.0" : toDamlDecimal(raw);
 }
 
 function normalise(e: unknown): FinalityEvent["reason"] {
   const t = JSON.stringify((e as InteractiveSubmissionError)?.body ?? String(e));
   if (/SIGNATURE|INVALID_SIGNATURE|signedBy/i.test(t)) return "BAD_SIGNATURE";
-  if (/KycApproval|not.?allowlisted/i.test(t)) return "NOT_ALLOWLISTED";
+  if (/account agreement|is not active|not.?allowlisted/i.test(t)) return "NOT_ALLOWLISTED";
+  if (/shard .*limit exceeded|supply cap/i.test(t)) return "SUPPLY_CAP";
   if (/insufficient|Insufficient/.test(t)) return "INSUFFICIENT_BALANCE";
   if (/paused/i.test(t)) return "PAUSED";
   return "LEDGER_ERROR";

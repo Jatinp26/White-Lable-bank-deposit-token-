@@ -1,0 +1,13 @@
+{
+  "instrumentId": "TWD-TD",
+  "decimals": 2,
+  "supplyCap": "10000000000.0",
+  "shardLimits": ["2500000000.0", "2500000000.0", "2500000000.0", "2500000000.0"],
+  "wallets": [
+    { "id": "HQ", "hint": "DemoHQ", "whitelisted": true },
+    { "id": "BR-EAST", "hint": "DemoBranchEast", "whitelisted": true },
+    { "id": "BR-WEST", "hint": "DemoBranchWest", "whitelisted": true },
+    { "id": "BR-NORTH", "hint": "DemoBranchNorth", "whitelisted": true },
+    { "id": "BR-SOUTH", "hint": "DemoBranchSouth", "whitelisted": false }
+  ]
+}

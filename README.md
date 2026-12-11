@@ -60,9 +60,9 @@ npm run start:dev          # http://localhost:8080
 | `src/apps/` | L4 應用：17 個應用案例、示範用 FIDO2 核准 |
 | `proto/twdtd/v1/` | 介面的語言中立定義（protobuf） |
 | `web/` | 前端（繁中、RWD、無建置步驟、嚴格 CSP） |
-| `daml/` | Canton `DepositToken` Daml 套件與 Daml Script 測試 |
+| `daml/` | Canton 代幣標準 V2（CIP-0056／CIP-0112）TWD-TD registry、DvP 套件與 Daml Script 測試（見 [docs/CANTON-TOKEN-STANDARD.md](docs/CANTON-TOKEN-STANDARD.md)） |
 | `contracts/` | `DepositTokenV2`（v4：五權分立、白名單、無 EIP-712）、舊版 `Token`／`SettlementConsumer`／`KeyRegistry` 與 forge 測試 |
-| `canton-localnet/` | Canton LocalNet（私有同步器、node-hosted parties） |
+| `canton-localnet/` | Canton LocalNet（私有同步器 deposits；relayer 與風控分屬不同 Ledger API user） |
 | `deploy/gcp/` | Cloud Run + IAP 部署腳本 |
 | `deploy/rke2/` | 地端 RKE2 Kustomize 清單（含 Traefik 防護 middleware） |
 | `deploy/security/` | Prometheus 告警、Grafana 儀表板（as code）、Falco、Wazuh、Alloy／Loki 設定 |
@@ -70,11 +70,13 @@ npm run start:dev          # http://localhost:8080
 
 ## 執行鏈模式
 
-預設兩條鏈皆為**模擬**（行為對齊合約與 Daml：驗簽、角色、防重放、UTXO、supplyCap、actAs）。切換實鏈：
+預設兩條鏈皆為**模擬**（行為對齊合約與 Daml：驗簽、角色、防重放、UTXO、四眼鑄造、分片上限、雙邊 KYC／凍結、暫停、actAs）。切換實鏈：
 
 ```bash
-# Canton LocalNet（見 canton-localnet/run.sh）
+# Canton LocalNet（canton-localnet/run.sh：建置 DAR、啟動 Canton、建立 party／使用者／TWD-TD 工具與帳戶）
 CANTON_MODE=live CANTON_LEDGER_URL=http://localhost:7575 CANTON_PARTIES_FILE=canton-localnet/parties.json npm run start:dev
+# 對 LocalNet 的端對端測試（鑄造四眼 → 調撥 → 轉帳 → 贖回、重放防護、KYC 拒絕、外部簽章 prepare）
+CANTON_LIVE_URL=http://localhost:7575 CANTON_PARTIES_FILE=canton-localnet/parties.json npx vitest run test/cantonLive.test.ts
 
 # Besu
 BESU_MODE=live BESU_RPC_URL=... BESU_SETTLEMENT_CONTRACT=0x... BESU_TOKEN_ADDRESS=0x... \

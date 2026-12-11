@@ -1,6 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { CantonExternalAdapter, CantonContracts, InteractiveSubmissionClient, partyFingerprint } from "../../src/infra/canton/interactiveSubmission.js";
+import { CantonExternalAdapter, InteractiveSubmissionClient, partyFingerprint } from "../../src/infra/canton/interactiveSubmission.js";
+import type { RegistryReader } from "../../src/chains/canton/registry.js";
 import { cantonDecoder, simDecoder } from "../../src/pillars/custody/decoders.js";
 import { DevCustody } from "../../src/pillars/custody/devCustody.js";
 import { DemoApprovals } from "../../src/apps/demoApprovals.js";
@@ -8,8 +9,9 @@ import { CustodyRefusal } from "../../src/ports/custody.js";
 import { intentHash, LedgerIntent } from "../../src/ports/intent.js";
 import { LedgerRefusal } from "../../src/ports/ledger.js";
 
-/** D-3: Canton external party via JSON Ledger API v2 interactive submission (fake participant). */
+/** D-3: Canton external parties via JSON Ledger API v2 interactive submission (fake participant). */
 const ISSUER = "issuer::1220aa";
+const RISK = "risk::1220cc";
 const ALICE = "alice::1220bb";
 const HASH = Buffer.alloc(32, 7).toString("base64");
 const NOW = new Date("2026-12-08T06:00:00Z");
@@ -29,18 +31,21 @@ function participant(opts: { failExecute?: string } = {}) {
       return json(200, {});
     }
     if (path.endsWith("/ledger-end")) return json(200, { offset: 42 });
+    if (path.endsWith("/connected-synchronizers")) return json(200, { connectedSynchronizers: [{ synchronizerId: "deposits::1220" }] });
     return json(404, {});
   }) as unknown as typeof fetch;
-  const ev = (contractId: string, createArgument: any = {}) => ({ contractId, templateId: "t", createArgument, signatories: [] });
-  const contracts: CantonContracts = {
-    issuerConfig: async () => ev("cfg#1"),
-    supplyState: async () => ev("sup#1"),
-    account: async (o) => ev(`acct#${o}`),
-    kyc: async (s) => ev(`kyc#${s}`),
-    selectHoldings: async () => ["h#1"],
-    balance: async () => "0.0",
-    totalSupply: async () => "100.0",
+  const inst = { admin: ISSUER, riskControl: RISK, id: "TWD-TD", decimals: 2, supervisors: [] };
+  const ev = (contractId: string, createArgument: any = {}) => ({ contractId, templateId: "t", createArgument: { inst, ...createArgument }, signatories: [], createdEventBlob: "YmxvYg==", synchronizerId: "deposits::1220" });
+  const contracts: RegistryReader = {
+    cfg: { packageName: "twdtd-deposit-token", issuerParty: ISSUER, instrumentId: "TWD-TD", keyPrefix: "twdtd.demobank.tw/" },
+    factory: async () => ev("reg#1"),
+    state: async () => ev("st#1"),
+    shards: async () => [ev("sh#0", { shardId: 0, limit: "1000.0", issued: "0.0" })],
+    agreement: async (o) => ev(`ag#${o}`, { owner: o, accountId: "A-1", status: "AS_Active" }),
+    holdings: async (o) => [{ cid: "h#1", owner: o, accountId: "A-1", amount: "500.0", locked: false }],
     receipt: async (id) => (executed ? ev(`rcpt#${id}`) : undefined),
+    mintRequest: async () => undefined,
+    pendingTransfer: async () => undefined,
   };
   return { calls, fetchImpl, contracts };
 }
@@ -48,11 +53,12 @@ function participant(opts: { failExecute?: string } = {}) {
 async function setup(decoders = [simDecoder, cantonDecoder({ trustPreparingParticipant: true })], p = participant()) {
   const custody = new DevCustody({ decoders, clock: () => NOW });
   const key = await custody.createKey({ keyRef: "k:T1m:DEMO", tier: "T1m", algo: "ED25519", backend: "SOFTWARE", policyId: "POL-T1m" });
+  const riskKey = await custody.createKey({ keyRef: "k:T1m:RISK", tier: "T1m", algo: "ED25519", backend: "SOFTWARE", policyId: "POL-T1m" });
   const approvals = new DemoApprovals((d) => custody.registerDevice(d), () => NOW);
   const adapter = new CantonExternalAdapter({
     ledgerId: "canton-1", client: new InteractiveSubmissionClient({ baseUrl: "http://p:7575", userId: "ops", fetchImpl: p.fetchImpl }),
-    contracts: p.contracts, packageName: "deposit-token", issuerParty: ISSUER, asset: "TWDTD",
-    parties: { alice: ALICE }, keyRefs: { [ISSUER]: "k:T1m:DEMO" }, clock: () => NOW, pollMs: 1, maxPolls: 2,
+    registry: p.contracts, asset: "TWDTD",
+    parties: { alice: ALICE }, keyRefs: { [ISSUER]: "k:T1m:DEMO", [RISK]: "k:T1m:RISK", [ALICE]: "k:T1m:RISK" }, clock: () => NOW, pollMs: 1, maxPolls: 2,
   });
   const intent: LedgerIntent = {
     intentId: "0190a000-0000-7000-8000-0000000000c1", businessRef: "C-1", type: "MINT", asset: "TWDTD",
@@ -61,7 +67,7 @@ async function setup(decoders = [simDecoder, cantonDecoder({ trustPreparingParti
   };
   const h = intentHash(intent);
   const appr = [approvals.assertion("1000101", "MAKER", h), approvals.assertion("1000102", "CHECKER", h)];
-  return { custody, key, adapter, intent, appr, p };
+  return { custody, key, riskKey, adapter, intent, appr, p };
 }
 
 const collect = async <T>(it: AsyncIterable<T>) => {
@@ -71,23 +77,39 @@ const collect = async <T>(it: AsyncIterable<T>) => {
 };
 
 describe("Canton interactive submission (D-3)", () => {
-  it("prepare → custody signs the prepared-transaction hash with the issuer's own key → execute → FINAL", async () => {
+  it("mint: one prepared transaction (MintRequest + approve) signed by the issuer and risk-control keys → execute → FINAL", async () => {
     const { custody, key, adapter, intent, appr, p } = await setup();
     const payload = await adapter.prepare(intent);
-    expect(p.calls[0].body).toMatchObject({ commandId: intent.intentId, actAs: [ISSUER], userId: "ops" });
-    expect(p.calls[0].body.commands[0].ExerciseCommand.choice).toBe("Account_Credit");
+    const prep = p.calls.find((c) => c.path.endsWith("/prepare"))!;
+    expect(prep.body).toMatchObject({ commandId: intent.intentId, actAs: [ISSUER, RISK], userId: "ops", readAs: [], synchronizerId: "deposits::1220" });
+    const cmd = prep.body.commands[0].CreateAndExerciseCommand;
+    expect(cmd).toMatchObject({ templateId: "#twdtd-deposit-token:TwdTd.Issuance:MintRequest", choice: "MintRequest_Approve" });
+    expect(cmd.createArguments).toMatchObject({ owner: ALICE, accountId: "A-1", amount: "100.0", instructionId: intent.intentId });
+    expect(payload.signerKeyRefs).toEqual(["k:T1m:DEMO", "k:T1m:RISK"]);
     expect(payload.digests[0]).toBe(Buffer.from(HASH, "base64").toString("hex"));
-    const r = await custody.sign({ requestId: "r", keyRef: "k:T1m:DEMO", payload, intent, approvals: appr, ruleDecisionHash: intent.ruleDecisionHash, expiresAt: intent.expiresAt });
-    await adapter.submit(payload, r.signatures);
+    const sign = (keyRef: string) => custody.sign({ requestId: "r-" + keyRef, keyRef, payload, intent, approvals: appr, ruleDecisionHash: intent.ruleDecisionHash, expiresAt: intent.expiresAt });
+    const [a, b] = [await sign("k:T1m:DEMO"), await sign("k:T1m:RISK")];
+    await adapter.submit(payload, [...a.signatures, ...b.signatures]);
     const exec = p.calls.find((c) => c.path.endsWith("/execute"))!.body;
+    expect(exec.partySignatures.signatures.map((x: any) => x.party)).toEqual([ISSUER, RISK]);
     const s = exec.partySignatures.signatures[0];
-    expect(s.party).toBe(ISSUER);
     expect(s.signatures[0]).toMatchObject({ format: "SIGNATURE_FORMAT_CONCAT", signingAlgorithmSpec: "SIGNING_ALGORITHM_SPEC_ED25519", signedBy: "1220aa" });
     const pub = createPublicKey({ key: Buffer.from(key.publicKey, "base64"), format: "der", type: "spki" });
     expect(verify(null, Buffer.from(HASH, "base64"), pub, Buffer.from(s.signatures[0].signature, "base64"))).toBe(true);
     const states = (await collect(adapter.track(intent.intentId))).map((e) => e.state);
     expect(states).toEqual(["SUBMITTED", "FINAL"]);
     expect(await adapter.isExecuted(intent.intentId)).toBe(true);
+  });
+
+  it("transfer: TransferFactory_Transfer with the registry contracts disclosed, actAs the sender only", async () => {
+    const { adapter, intent, p } = await setup();
+    await adapter.prepare({ ...intent, intentId: "0190a000-0000-7000-8000-0000000000c2", type: "TRANSFER", legs: [{ from: "alice", to: "alice", amount: "25.00", scale: 2 }] });
+    const body = p.calls.find((c) => c.path.endsWith("/prepare"))!.body;
+    expect(body.actAs).toEqual([ALICE]);
+    expect(body.synchronizerId).toBe("deposits::1220");
+    expect(body.commands[0].ExerciseCommand).toMatchObject({ templateId: "#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferFactory", choice: "TransferFactory_Transfer" });
+    expect(body.commands[0].ExerciseCommand.choiceArgument.transfer).toMatchObject({ amount: "25.0", inputHoldingCids: ["h#1"], instrumentId: { admin: ISSUER, id: "TWD-TD" } });
+    expect(body.disclosedContracts.map((d: any) => d.contractId)).toEqual(["reg#1", "st#1", "ag#" + ALICE]);
   });
 
   it("fail-closed: without a trusted decoder the key pillar refuses to sign Canton payloads", async () => {
@@ -101,8 +123,10 @@ describe("Canton interactive submission (D-3)", () => {
   it("participant rejection is normalised; ATOMIC is refused as CAPABILITY_MISSING; fingerprint parsing", async () => {
     const { custody, adapter, intent, appr } = await setup(undefined, participant({ failExecute: "INVALID_SIGNATURE" }));
     const payload = await adapter.prepare(intent);
-    const r = await custody.sign({ requestId: "r", keyRef: "k:T1m:DEMO", payload, intent, approvals: appr, ruleDecisionHash: intent.ruleDecisionHash, expiresAt: intent.expiresAt });
-    await adapter.submit(payload, r.signatures);
+    const sign = (keyRef: string) => custody.sign({ requestId: "r-" + keyRef, keyRef, payload, intent, approvals: appr, ruleDecisionHash: intent.ruleDecisionHash, expiresAt: intent.expiresAt });
+    const r = await sign("k:T1m:DEMO");
+    await expect(adapter.submit(payload, r.signatures)).rejects.toThrow(/missing signature for risk/);
+    await adapter.submit(payload, [...r.signatures, ...(await sign("k:T1m:RISK")).signatures]);
     const ev = await collect(adapter.track(intent.intentId));
     expect(ev.at(-1)).toMatchObject({ state: "REJECTED", reason: "BAD_SIGNATURE" });
     await expect(adapter.prepare({ ...intent, type: "ATOMIC" })).rejects.toBeInstanceOf(LedgerRefusal);

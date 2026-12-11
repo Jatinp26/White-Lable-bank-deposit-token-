@@ -427,7 +427,7 @@ function viewOps() {
       <h2>提出申請</h2>
       <form id="f-req" autocomplete="off">
         <div class="fld"><label>作業類型</label><div class="seg">${Object.entries(TYPE_LABEL).map(([k, l]) => h`<button type="button" class="${f.type === k ? "on" : ""}" data-act="ftype" data-v="${k}">${l}</button>`)}</div></div>
-        <div class="fld"><label>執行鏈（CSI chain 欄位）</label><div class="seg">${["CANTON", "BESU"].map((c) => h`<button type="button" class="${f.chain === c ? "on" : ""}" data-act="fchain" data-v="${c}">${c === "BESU" ? "Besu（EVM）" : "Canton（Daml）"}</button>`)}</div></div>
+        <div class="fld"><label>執行鏈（CSI chain 欄位）</label><div class="seg">${["CANTON", "BESU"].map((c) => h`<button type="button" class="${f.chain === c ? "on" : ""}" data-act="fchain" data-v="${c}">${c === "BESU" ? "Besu（EVM）" : "Canton（Daml · 代幣標準 V2）"}</button>`)}</div></div>
         <div class="grid g2">
           ${rule.from ? h`<div class="fld"><label for="from">轉出錢包</label><select id="from" data-f="fromWallet"><option value="">請選擇</option>${opt(rule.from, f.fromWallet)}</select></div>` : ""}
           ${rule.to ? h`<div class="fld"><label for="to">收款錢包</label><select id="to" data-f="toWallet"><option value="">請選擇</option>${opt(rule.to, f.toWallet)}</select></div>` : ""}
@@ -705,7 +705,7 @@ function viewSecurity() {
       <div class="lbl">緊急暫停（Kill switch 第 1 級）${srcTag(true)}</div>
       <div class="val">${k.paused ? (k.manual ? "⛔ 已人工暫停" : "⛔ 系統自動暫停") : "● 正常受理"}</div>
       <div class="small muted">${k.paused ? h`${k.reason}<br>${k.by ?? ""}・${k.at ? tpe(k.at) : ""}` : "暫停後新申請與覆核一律拒絕，不再簽章、不再送鏈。"}</div>
-      <div class="small muted mt-xs">第 2 級暫停 Relayer、第 3 級 Daml 凍結，依事件應變手冊由維運執行。</div>
+      <div class="small muted mt-xs">第 2 級暫停 Relayer、第 3 級 Daml 暫停（InstrumentState）或帳戶凍結（AccountAgreement），依事件應變手冊由維運執行。</div>
       ${isAdmin ? h`<form id="f-kill" class="row mt" autocomplete="off">
           <input id="kill-reason" maxlength="200" placeholder="${k.paused ? "恢復原因（須對帳一致）" : "暫停原因，例如：疑似金鑰外洩"}" required>
           <button class="btn ${k.paused ? "ok" : "bad"} sm" type="submit" data-mode="${k.paused ? "resume" : "pause"}">${k.paused ? "恢復受理" : "啟動緊急暫停"}</button>

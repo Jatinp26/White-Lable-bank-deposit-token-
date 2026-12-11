@@ -94,7 +94,7 @@ jobs:
           ruby -ryaml -e 'YAML.load_file("deploy/security/falco/twdtd_rules.yaml"); YAML.load_file("deploy/security/falco/falcosidekick-values.yaml")'
 
   daml:
-    name: Daml DepositToken (build + script tests)
+    name: Daml TWD-TD Token Standard V2 (build + script tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -108,16 +108,39 @@ jobs:
           curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/dpm-install.sh" https://get.digitalasset.com/install/install.sh
           sh "$RUNNER_TEMP/dpm-install.sh"
           echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
-      - name: Build DepositToken DAR
-        working-directory: daml/deposit-token
+      - name: Build all packages (vendored Token Standard APIs, registry, DvP, tests)
+        working-directory: daml
         run: |
-          dpm install package
-          dpm build
+          (cd twdtd-deposit-token && dpm install package)
+          dpm build --all
       - name: Run Daml Script tests
-        working-directory: daml/deposit-token-tests
+        working-directory: daml/twdtd-tests
+        run: dpm test
+
+  canton-e2e:
+    name: Canton end-to-end (sandbox, live adapter)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dpm
         run: |
-          dpm build
-          dpm test
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/dpm-install.sh" https://get.digitalasset.com/install/install.sh
+          sh "$RUNNER_TEMP/dpm-install.sh"
+          echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
+      - run: (cd daml/twdtd-deposit-token && dpm install package)
+      - run: npm ci
+      - name: LocalNet (dpm sandbox) with parties, users, instrument and accounts
+        run: canton-localnet/run.sh
+      - name: Live adapter tests
+        run: CANTON_LIVE_URL=http://localhost:7575 CANTON_PARTIES_FILE=$PWD/canton-localnet/parties.json npx vitest run test/cantonLive.test.ts
 
   solidity:
     name: Solidity (forge test + Slither)
@@ -282,7 +305,7 @@ jobs:
 
   evidence:
     name: Pre-release security evidence pack (R-25)
-    needs: [node, perf-smoke, security-monitoring, daml, solidity, sast, secrets, container, k8s, terraform]
+    needs: [node, perf-smoke, security-monitoring, daml, canton-e2e, solidity, sast, secrets, container, k8s, terraform]
     if: always()
     runs-on: ubuntu-latest
     steps:

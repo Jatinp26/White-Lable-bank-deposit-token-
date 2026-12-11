@@ -85,6 +85,7 @@ export async function createApp(config: AppConfig): Promise<App> {
 
   // --- Canton route
   const issuerParty = config.canton.parties?.issuer ?? simCantonParty("DemoBank");
+  const riskParty = config.canton.parties?.riskControl ?? simCantonParty("DemoBankRiskControl");
   const cProfile = cantonProfile({ issuerParty, symbol: config.canton.symbol });
   const onboarded = wallets.all().filter((w) => w.whitelisted).map((w) => w.cantonParty);
   const canton: ChainAdapter =
@@ -95,9 +96,13 @@ export async function createApp(config: AppConfig): Promise<App> {
             userId: config.canton.userId,
             token: config.canton.token ? async () => config.canton.token : undefined,
           }),
-          packageName: config.canton.packageName,
-          issuerParty,
-          symbol: config.canton.symbol,
+          riskLedger: new LedgerClient({
+            baseUrl: config.canton.riskLedgerUrl ?? config.canton.ledgerUrl!,
+            userId: config.canton.riskUserId,
+            token: config.canton.riskToken ? async () => config.canton.riskToken : undefined,
+          }),
+          riskParty,
+          registry: { packageName: config.canton.packageName, issuerParty, instrumentId: config.canton.instrumentId, keyPrefix: config.canton.keyPrefix },
           ledgerUrl: config.canton.ledgerUrl!,
           profile: cProfile,
           signerRoles: signerRoles([[signer.address(), ROLE_ALL]]),
@@ -105,9 +110,10 @@ export async function createApp(config: AppConfig): Promise<App> {
       : new SimCantonAdapter({
           profile: cProfile,
           issuerParty,
+          riskParty,
           relayerActAs: new Set([issuerParty, ...wallets.all().map((w) => w.cantonParty)]),
+          riskActAs: new Set([riskParty]),
           accounts: new Set(onboarded),
-          kyc: new Set(onboarded),
           supplyCap: BigInt(10_000_000_000) * 10n ** 18n,
           signerRoles: signerRoles([[signer.address(), ROLE_ALL]]),
         });

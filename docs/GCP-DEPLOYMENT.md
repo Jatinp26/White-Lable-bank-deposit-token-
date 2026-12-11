@@ -125,7 +125,7 @@ gcloud artifacts repositories delete twdtd --location asia-east1
 | B3 | 稽核軌跡防竄改錨定 | Cloud Storage bucket + Bucket Lock（保存期限鎖定）；BigQuery 供內稽查詢 | 定期把雜湊鏈 head 與 CSV 寫入 WORM bucket |
 | B4 | 銀行簽章金鑰 | **Cloud KMS HSM**，演算法 `EC_SIGN_SECP256K1_SHA256`（HSM 防護等級支援 secp256k1） | 實作 `InstructionSigner` 的 KMS 版本（DER → r,s,v、low-S 正規化）；簡報第 9 頁的待驗項目 |
 | B5 | Besu 私有鏈 | GKE 或 Compute Engine 區域型 MIG（IBFT 2.0 驗證者跨 3 個 zone）、內部 LB 暴露 RPC | `BESU_MODE=live`；Relayer 交易簽章改用 KMS（地址白名單） |
-| B6 | Canton participant | GKE（或 VM）+ Cloud SQL PostgreSQL；participant 金鑰放 KMS | `CANTON_MODE=live`；Ledger API 改用 OAuth2 JWT（Secret Manager 輪替） |
+| B6 | Canton participant | GKE（或 VM）+ Cloud SQL PostgreSQL；participant 金鑰放 KMS | `CANTON_MODE=live`；Ledger API 改用 OAuth2 JWT（Secret Manager 輪替）；relayer（`CANTON_TOKEN`）與風控（`CANTON_RISK_TOKEN`）使用不同使用者與憑證 |
 | B7 | 銀行間私有同步器 | 以 Cloud Interconnect／HA VPN 或 Private Service Connect 連至營運方的 sequencer/mediator | 設定 `synchronizerId`；監理機關 observer 節點唯讀 |
 | B8 | PAM 串接 | Direct VPC egress → Cloud Interconnect／VPN 至行內 PAM | `PAM_PROVIDER=http` 並依廠商規格覆寫欄位對應（見 `docs/PAM-INTEGRATION.md`） |
 | B9 | 核心存款系統 | 同上網路路徑 | 以真實 API 實作 `CoreBanking` 介面（圈存、解圈、入帳） |

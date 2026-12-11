@@ -41,7 +41,7 @@
 | V13 API | CSRF：自訂標頭 + JSON content-type + Origin 檢查 + SameSite | `http.test.ts` |
 | V14 設定 | CSP（`script-src 'self'`，無 inline）、HSTS、XFO DENY、nosniff、Referrer-Policy、COOP/CORP；靜態檔僅服務啟動時載入的白名單（無路徑穿越） | `http.test.ts` |
 | 前端 XSS | 所有動態值經 `esc()`；事件委派，無 inline handler | 程式審查 |
-| 帳本層 | Besu：EIP-712 驗簽、per-intent 簽章角色、到期、`executed()` 防重放；Canton：`commandId = instructionId` 去重、`actAs` 授權、supplyCap、KYC、凍結；CSI 以不同 chainId 分隔兩鏈，跨鏈重放被拒 | `chains.test.ts`、Daml 測試、`RoleEnforcement.t.sol` |
+| 帳本層 | Besu：EIP-712 驗簽、per-intent 簽章角色、到期、`executed()` 防重放；Canton：代幣標準 V2 registry；四眼鑄造（relayer 與風控為不同 Ledger API user）、分片發行上限、雙邊 KYC／凍結、暫停、持有人不能單獨銷毀、explicit disclosure（無 readAs）、`SettlementReceipt` 冪等；CSI 以不同 chainId 分隔兩鏈，跨鏈重放被拒 | `chains.test.ts`、Daml 測試、`RoleEnforcement.t.sol` |
 | 對帳 | 每次結算後驗證「Besu + Canton 流通量 = 存款負債」，不符即告警並暫停受理 | `operations.test.ts` |
 
 ## 4. 殘餘風險（上線前必須處理）
@@ -53,7 +53,7 @@
 | 開發簽章金鑰 | 示範金鑰存於 Secret Manager 並在記憶體中使用 | B4（Cloud KMS HSM secp256k1） |
 | 稽核截尾 | 雜湊鏈可偵測竄改與刪除中段，但無法偵測「從尾端整段刪除」 | B3（WORM 錨定 head） |
 | 速率限制在記憶體 | 單實例有效，多實例需改由 Cloud Armor | B10 |
-| 實鏈 adapter 未做端對端驗證 | `BesuLiveAdapter`、`CantonLiveAdapter` 只有單元層級；LocalNet e2e 尚未執行 | 簡報第 13 頁下一步 |
+| Besu 實鏈 adapter 未做端對端驗證 | `BesuLiveAdapter` 只有單元層級。`CantonLiveAdapter` 已對 Canton 3.5 LocalNet（私有 synchronizer）執行端對端測試（`test/cantonLive.test.ts`） | 簡報第 13 頁下一步 |
 | KMS 簽章格式 | DER → (r,s,v)、low-S 正規化尚未實作 | B4 |
 
 ## 5. 重現方式

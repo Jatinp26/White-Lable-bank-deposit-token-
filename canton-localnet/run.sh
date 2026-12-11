@@ -1,51 +1,49 @@
 #!/usr/bin/env bash
-# Starts the Canton LocalNet, seeds the DepositToken contracts and prints the
-# environment variables that switch the demo server's Canton path to live mode.
-#
-# Prerequisites: dpm (Daml SDK 3.5.x), a Canton 3.x release unpacked at
-# $CANTON_HOME, Java 17+, jq.
+# Starts a local Canton, uploads the TWD-TD DARs, sets up parties, the two Ledger API users
+# (relayer, risk control), the instrument and the wallet accounts, and prints the console env.
+#   CANTON_HOME=<Canton 3.x release> ./run.sh   private "deposits" synchronizer (canton.conf)
+#   ./run.sh                                     dpm sandbox, same ports
+# Prerequisites: dpm (Daml SDK 3.5.x), Java 17+.
 set -euo pipefail
 cd "$(dirname "$0")"
-: "${CANTON_HOME:?set CANTON_HOME to an unpacked Canton 3.x release}"
+export PATH="$HOME/.dpm/bin:$PATH"
+LEDGER_PORT=5011
+JSON_PORT=7575
+TESTS_DAR=../daml/twdtd-tests/.daml/dist/twdtd-tests-1.0.0.dar
 
-echo "==> Building DARs"
-(cd ../daml/deposit-token && dpm build)
-(cd ../daml/deposit-token-tests && dpm build)
+echo "==> Building DARs (daml/multi-package.yaml)"
+(cd ../daml && dpm build --all)
 
-echo "==> Starting Canton (log: log/canton.log)"
 mkdir -p log
-rm -f parties.json setup-input.json setup-output.json branch-*.json
-"$CANTON_HOME/bin/canton" daemon -c canton.conf --bootstrap bootstrap.canton --log-file-name log/canton.log &
-CANTON_PID=$!
-trap 'echo "Canton still running as PID $CANTON_PID (kill $CANTON_PID to stop)"' EXIT
+rm -f parties.json ready
+if [ -n "${CANTON_HOME:-}" ]; then
+  echo "==> Starting Canton (log: log/canton.log)"
+  "$CANTON_HOME/bin/canton" daemon -c canton.conf --bootstrap bootstrap.canton --log-file-name log/canton.log > log/canton.out 2>&1 &
+else
+  echo "==> Starting dpm sandbox (log: log/sandbox.log)"
+  dpm sandbox --ledger-api-port "$LEDGER_PORT" --json-api-port "$JSON_PORT" --canton-port-file ready > log/sandbox.log 2>&1 &
+fi
+PID=$!
+trap 'echo "Canton still running as PID $PID (kill $PID to stop)"' EXIT
 
-for _ in $(seq 1 120); do
-  [ -f setup-input.json ] && break
-  sleep 2
-done
-[ -f setup-input.json ] || { echo "Canton bootstrap did not finish; see log/canton.log"; exit 1; }
+for _ in $(seq 1 150); do [ -f ready ] && break; sleep 2; done
+[ -f ready ] || { echo "Canton did not become ready; see log/"; exit 1; }
 
-TESTS_DAR=../daml/deposit-token-tests/.daml/dist/deposit-token-tests-0.1.0.dar
-
-echo "==> Seeding IssuerConfig, SupplyState, HQ + first branch accounts and KYC"
-dpm script --dar "$TESTS_DAR" --script-name DepositToken.Setup:setup \
-  --ledger-host localhost --ledger-port 5011 \
-  --input-file setup-input.json --output-file setup-output.json
-
-for f in branch-*.json; do
-  echo "==> Onboarding $f"
-  dpm script --dar "$TESTS_DAR" --script-name DepositToken.Setup:onboardBranch \
-    --ledger-host localhost --ledger-port 5011 --input-file "$f"
-done
+echo "==> Parties, users, TWD-TD instrument and wallet accounts (TwdTd.LocalNet:init)"
+dpm script --dar "$TESTS_DAR" --script-name TwdTd.LocalNet:init \
+  --ledger-host localhost --ledger-port "$LEDGER_PORT" --upload-dar true \
+  --input-file localnet-input.json --output-file parties.json
 
 cat <<OUT
 
-LocalNet is up. JSON Ledger API: http://localhost:7575 (no auth on LocalNet)
+LocalNet is up. JSON Ledger API: http://localhost:$JSON_PORT (no auth on LocalNet)
 
-Start the demo with the Canton path live:
+Start the console with the Canton path live:
   CANTON_MODE=live \\
-  CANTON_LEDGER_URL=http://localhost:7575 \\
-  CANTON_USER_ID=demo-bank-relayer \\
+  CANTON_LEDGER_URL=http://localhost:$JSON_PORT \\
   CANTON_PARTIES_FILE=$(pwd)/parties.json \\
   npm start
+
+End-to-end test against it:
+  CANTON_LIVE_URL=http://localhost:$JSON_PORT CANTON_PARTIES_FILE=$(pwd)/parties.json npx vitest run test/cantonLive.test.ts
 OUT

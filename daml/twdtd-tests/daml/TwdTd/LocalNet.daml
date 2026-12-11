@@ -1,0 +1,73 @@
+module TwdTd.LocalNet where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.TextMap (TextMap)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import TwdTd.Types
+import TwdTd.Util (metaWith)
+import TwdTd.Config
+import TwdTd.Account
+import TwdTd.Bootstrap
+
+data WalletInput = WalletInput with
+    id          : Text
+    hint        : Text
+    whitelisted : Bool
+  deriving (Eq, Show)
+
+data LocalNetInput = LocalNetInput with
+    instrumentId : Text
+    decimals     : Int
+    supplyCap    : Decimal
+    shardLimits  : [Decimal]
+    wallets      : [WalletInput]
+  deriving (Eq, Show)
+
+-- | Sets up a fresh participant for the console: parties, the two Ledger API users
+-- (relayer and risk control are deliberately different users), the instrument and
+-- one auto-accept account per whitelisted wallet. The output map is CANTON_PARTIES_FILE.
+init : LocalNetInput -> Script (TextMap Party)
+init input = do
+  issuer <- allocateParty "DemoBank"
+  risk <- allocateParty "DemoBankRiskControl"
+  compliance <- allocateParty "DemoBankCompliance"
+  pauser <- allocateParty "DemoBankPauser"
+  regulator <- allocateParty "FSC"
+  walletParties <- forA input.wallets $ \w -> do
+    p <- allocateParty w.hint
+    pure (w, p)
+
+  relayer <- validateUserId "twdtd-relayer"
+  createUser (User relayer (Some issuer))
+    (CanReadAs regulator :: CanActAs issuer :: map (CanActAs . snd) walletParties)
+  riskUser <- validateUserId "twdtd-risk"
+  createUser (User riskUser (Some risk)) [CanActAs risk]
+
+  let inst = InstrumentInfo with
+        admin = issuer; riskControl = risk; id = input.instrumentId
+        decimals = input.decimals; supervisors = [regulator]
+  proposal <- submit issuer do
+    createCmd InstrumentProposal with
+      inst; pauser; compliance
+      meta = metaWith [(keyPrefix <> "name", "New Taiwan Dollar tokenized deposit")]
+      limits = defaultLimits
+      supplyCap = input.supplyCap
+      collateralAccountRef = "DEMO-RESERVE-001"
+      shardLimits = input.shardLimits
+  launch <- submit risk do exerciseCmd proposal InstrumentProposal_Accept
+
+  now <- getTime
+  forA_ [(w, p) | (w, p) <- walletParties, w.whitelisted] $ \(w, p) -> do
+    offer <- submit compliance do
+      exerciseCmd launch.onboardingCid OnboardingRole_OfferAccount with
+        owner = p; accountId = w.id; autoAccept = True
+        kycRef = "KYC-" <> w.id; kycValidUntil = addRelTime now (days 365); termsHash = "twdtd-terms-v1"
+    submit p do exerciseCmd offer AccountOpeningOffer_Accept
+
+  pure $ TextMap.fromList $
+    [ ("issuer", issuer), ("riskControl", risk), ("compliance", compliance)
+    , ("pauser", pauser), ("regulator", regulator) ]
+    <> [(w.id, p) | (w, p) <- walletParties]

@@ -80,6 +80,7 @@ if (slither) {
 } else add("智能合約靜態分析", "Slither", "solidity", gate("solidity"), "no data");
 
 add("Daml 合約測試", "Daml Script", "daml", gate("daml"), "見 CI 紀錄");
+add("Canton 端對端", "LocalNet + live adapter", "canton-e2e", gate("canton-e2e"), "見 CI 紀錄");
 
 if (trivy) {
   const v = (trivy.data.Results ?? []).flatMap((r) => r.Vulnerabilities ?? []);

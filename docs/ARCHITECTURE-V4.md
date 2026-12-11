@@ -44,12 +44,12 @@ D-4：新路徑沒有 EIP-712 驗章與 relayer。舊的 `Token.sol`＋`Settleme
 
 `src/infra/canton/interactiveSubmission.ts`：
 
-1. `POST /v2/interactive-submission/prepare`（`actAs` 為外部 party，例如發行行 `issuer::<fingerprint>`）取回 `preparedTransaction` 與 `preparedTransactionHash`。
+1. `POST /v2/interactive-submission/prepare`（`actAs` 為外部 party；鑄造為發行行＋風控兩個 party，同一筆交易兩把金鑰各簽一次；轉帳附上 registry 合約的 `disclosedContracts`；`synchronizerId` 取自設定、揭露合約或 party 已連線的同步器）取回 `preparedTransaction` 與 `preparedTransactionHash`。
 2. `UnsignedPayload.digests` 為該雜湊；金鑰支柱以該 party 自己的 Ed25519 金鑰簽章（T1m／T1r）。
 3. `POST /v2/interactive-submission/execute`，`partySignatures` 用 `SIGNATURE_FORMAT_CONCAT`、`SIGNING_ALGORITHM_SPEC_ED25519`，`signedBy` 為 party 的 fingerprint。
-4. 以 `SettlementReceipt` 判定終局與冪等。
+4. 以 instructionId 為鍵的 `SettlementReceipt`（鑄造、轉帳、贖回皆有）判定終局與冪等。
 
-參與者節點的 Ledger API 使用者不再需要發行行的 actAs 權限。限制：閘門 2 的 Canton 解碼器還不會自行重算 prepared-transaction 雜湊（R3 金鑰支柱），預設拒簽；只有明確設定信任準備節點時才簽。ATOMIC 與 CONTRACT_CALL 尚未支援（Daml Escrow／Swap 樣板為 PLANNED）。
+參與者節點的 Ledger API 使用者不再需要發行行的 actAs 權限。限制：閘門 2 的 Canton 解碼器還不會自行重算 prepared-transaction 雜湊（R3 金鑰支柱），預設拒簽；只有明確設定信任準備節點時才簽。ATOMIC 與 CONTRACT_CALL 在此 adapter 尚未接線；鏈上 DvP（代幣標準 allocation＋`SettlementFactory_SettleBatch`，`daml/twdtd-dvp`）已實作並有 Daml Script 測試。
 
 ## 介面定義與認證測試
 

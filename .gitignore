@@ -2,6 +2,8 @@ node_modules/
 .daml/
 canton-localnet/log/
 canton-localnet/*.json
+!canton-localnet/localnet-input.json
+canton-localnet/ready
 contracts/out/
 contracts/cache/
 .env

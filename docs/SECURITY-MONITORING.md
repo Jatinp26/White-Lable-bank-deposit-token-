@@ -33,7 +33,7 @@
 |---|---|---|---|
 | 1 | 暫停受理與覆核 | JIT 系統管理員（畫面按鈕） | ✓ 已實作 |
 | 2 | 暫停 Relayer（停止送鏈；Besu 合約 `pause()`） | 維運依應變手冊 | 手冊步驟 |
-| 3 | Daml 凍結（Canton 契約層凍結） | 維運＋發行方雙人 | 手冊步驟 |
+| 3 | Daml 暫停／凍結（`InstrumentState_Pause` 由 pauser 一把鑰匙即可；解除需 issuer＋riskControl；帳戶凍結 `AccountAgreement_SetStatus` 由 compliance 執行） | 維運＋發行方雙人 | 手冊步驟 |
 
 ---
 

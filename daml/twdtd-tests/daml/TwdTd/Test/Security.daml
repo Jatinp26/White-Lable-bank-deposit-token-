@@ -1,0 +1,219 @@
+module TwdTd.Test.Security where
+
+import Daml.Script
+import DA.Date (Month(..), date)
+import DA.Time (addRelTime, days, time)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as H
+import Splice.Api.Token.TransferInstructionV2 qualified as TI
+
+import TwdTd.Types
+import TwdTd.Util (contextWith, contextCid)
+import TwdTd.Config
+import TwdTd.Holding
+import TwdTd.Account
+import TwdTd.Supply
+import TwdTd.Issuance
+import TwdTd.Receipt
+
+import TwdTd.Test.Setup
+
+-- T1 (threat ids: docs/SECURITY-MODEL.md)
+test_no_single_key_creates_value : Script ()
+test_no_single_key_creates_value = do
+  w <- world
+  let b = w.bank
+      relayer = actAs [adminOf b, w.alice]
+  submitMustFail relayer do
+    createCmd DepositHolding with inst = b.inst; owner = w.alice; accountId = "A-001"; amount = 1.0; lock = None
+  submitMustFail relayer do
+    createCmd SupplyShard with inst = b.inst; shardId = 7; limit = 1000000000.0; issued = 0.0
+  submitMustFail relayer do
+    exerciseCmd b.launch.supplyCid SupplyControl_SetCap with newCap = 1000000000000.0
+  submitMustFail relayer do
+    createCmd SettlementReceipt with
+      inst = b.inst; kind = RK_Redemption; instructionId = "fake"; owner = w.alice; accountId = "A-001"
+      amount = 1.0; coreBankingRef = "fake"; retainUntil = addRelTime (time (date 2030 Jan 1) 0 0 0) (days 1)
+  ag <- agreementOf b w.alice "A-001"
+  submitMustFail (actAs (adminOf b)) do
+    exerciseCmd ag AccountAgreement_Credit with amount = 1.0
+  req <- requestMint b w.alice "A-001" 100.0 "self-approve"
+  st <- getStateCid b
+  sc <- getShardCid b 0
+  submitMustFail (adminOf b) do
+    exerciseCmd req MintRequest_Approve with stateCid = st; shardCid = sc; agreementCid = ag
+  submitMustFail (riskOf b) do
+    createCmd MintRequest with
+      inst = b.inst; owner = w.alice; accountId = "A-001"; amount = 1.0
+      instructionId = "x"; coreBankingRef = "x"; expiresAt = time (date 2030 Jan 1) 0 0 0
+  outstandingSupply b >>= assertEqD "nothing was issued" 0.0
+
+-- T2
+test_owner_cannot_burn_alone : Script ()
+test_owner_cannot_burn_alone = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.alice "A-001" 0 500.0 "m1"
+  res <- transferVia b w.alice "A-001" (burnAccount b) 500.0
+  instr <- pendingCid res
+  st <- getStateCid b
+  sc <- getShardCid b 0
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd instr TI.TransferInstruction_Accept with
+      actors = [w.alice]
+      extraArgs = ExtraArgs with
+        context = contextWith [contextCid ctxInstrumentState st, contextCid ctxSupplyShard sc]
+        meta = emptyMetadata
+  outstandingSupply b >>= assertEqD "supply intact" 500.0
+
+-- T3
+test_freeze_and_kyc_fail_closed : Script ()
+test_freeze_and_kyc_fail_closed = do
+  w <- world
+  let b = w.bank
+  carol <- allocateParty "Carol"
+  _ <- openAccount b carol "C-001" True
+  _ <- mint b w.alice "A-001" 0 1000.0 "m1"
+  carolAg <- agreementOf b carol "C-001"
+  _ <- submit b.compliance do
+    exerciseCmd carolAg AccountAgreement_SetStatus with newStatus = AS_Frozen; reason = "AML-2026-0042"
+  inputs <- unlockedCids b w.alice "A-001"
+  t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount carol "C-001") 100.0 inputs
+  ctx <- transferContext b w.alice "A-001" (Some (carol, "C-001"))
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+  aliceAg0 <- agreementOf b w.alice "A-001"
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t; actors = [w.alice]
+      extraArgs = ExtraArgs with
+        context = contextWith
+          [ contextCid ctxInstrumentState b.launch.stateCid
+          , contextCid ctxSenderAccount aliceAg0
+          , contextCid ctxReceiverAccount carolAg ]
+        meta = emptyMetadata
+  aliceAg <- agreementOf b w.alice "A-001"
+  _ <- submit b.compliance do
+    exerciseCmd aliceAg AccountAgreement_SetStatus with newStatus = AS_Suspended; reason = "KYC-REVIEW-9"
+  aliceInputs <- unlockedCids b w.alice "A-001"
+  t2 <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 100.0 aliceInputs
+  ctx2 <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t2; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx2; meta = emptyMetadata
+  req <- requestMint b w.alice "A-001" 10.0 "m2"
+  st <- getStateCid b
+  sc <- getShardCid b 0
+  suspendedAg <- agreementOf b w.alice "A-001"
+  submitMustFail (riskOf b) do
+    exerciseCmd req MintRequest_Approve with stateCid = st; shardCid = sc; agreementCid = suspendedAg
+  aliceAg2 <- agreementOf b w.alice "A-001"
+  submitMustFail w.alice do
+    exerciseCmd aliceAg2 AccountAgreement_SetStatus with newStatus = AS_Active; reason = "please"
+  _ <- submit b.compliance do
+    exerciseCmd aliceAg2 AccountAgreement_SetStatus with newStatus = AS_Active; reason = "KYC-REVIEW-9 cleared"
+  res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 100.0
+  _ <- pendingCid res
+  pure ()
+
+-- T4
+test_kyc_expiry_blocks_movement : Script ()
+test_kyc_expiry_blocks_movement = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.alice "A-001" 0 1000.0 "m1"
+  passTime (days 366)
+  inputs <- unlockedCids b w.alice "A-001"
+  t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 1.0 inputs
+  ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+  now <- getTime
+  ag <- agreementOf b w.alice "A-001"
+  _ <- submit b.compliance do
+    exerciseCmd ag AccountAgreement_RenewKyc with newKycRef = "kyc-A-001-2027"; newKycValidUntil = addRelTime now (days 365)
+  bobAg <- agreementOf b w.bob "B-001"
+  _ <- submit b.compliance do
+    exerciseCmd bobAg AccountAgreement_RenewKyc with newKycRef = "kyc-B-001-2027"; newKycValidUntil = addRelTime now (days 365)
+  res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 1.0
+  _ <- pendingCid res
+  pure ()
+
+-- T5
+test_pause_blocks_issuance_and_movement : Script ()
+test_pause_blocks_issuance_and_movement = do
+  w <- world
+  let b = w.bank
+  _ <- mint b w.alice "A-001" 0 1000.0 "m1"
+  st <- getStateCid b
+  submitMustFail (adminOf b) do exerciseCmd st InstrumentState_Pause with reason = "x"
+  paused <- submit b.pauser do exerciseCmd st InstrumentState_Pause with reason = "SOC incident 17"
+  inputs <- unlockedCids b w.alice "A-001"
+  t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 1.0 inputs
+  ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
+  submitMustFail (actAs w.alice <> readAs [adminOf b]) do
+    exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+      transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+  req <- requestMint b w.alice "A-001" 1.0 "m2"
+  sc <- getShardCid b 0
+  ag <- agreementOf b w.alice "A-001"
+  submitMustFail (riskOf b) do
+    exerciseCmd req MintRequest_Approve with stateCid = paused; shardCid = sc; agreementCid = ag
+  submitMustFail b.pauser do exerciseCmd paused InstrumentState_Unpause
+  submitMustFail (adminOf b) do exerciseCmd paused InstrumentState_Unpause
+  _ <- submit (actAs [adminOf b, riskOf b]) do exerciseCmd paused InstrumentState_Unpause
+  res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 1.0
+  _ <- pendingCid res
+  pure ()
+
+-- T8
+test_spending_rules : Script ()
+test_spending_rules = do
+  w <- world
+  let b = w.bank
+  r <- mint b w.alice "A-001" 0 100.0 "m1"
+  let hcid = toInterfaceContractId @H.Holding r.holdingCid
+  ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
+  let go sender inputs amount = do
+        t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") amount inputs
+        submitMustFail (actAs sender <> readAs [adminOf b, w.alice]) do
+          exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
+            transfer = t; actors = [sender]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
+  go w.alice [hcid, hcid] 150.0
+  go w.alice [hcid] 101.0
+  go w.alice [hcid] 0.005
+  go w.bob [hcid] 10.0
+  go (adminOf b) [hcid] 10.0
+  ag <- agreementOf b w.alice "A-001"
+  held <- submit (actAs b.compliance <> readAs [adminOf b]) do
+    exerciseCmd ag AccountAgreement_PlaceLegalHold with holdingCids = [hcid]; amount = 60.0; holdRef = "COURT-2026-001"
+  go w.alice [toInterfaceContractId held] 10.0
+  balance b w.alice "A-001" >>= assertEqD "40 remain spendable" 40.0
+  grossBalance b w.alice "A-001" >>= assertEqD "60 held" 100.0
+  _ <- submit (actAs b.compliance <> readAs [adminOf b]) do
+    exerciseCmd ag AccountAgreement_ReleaseLegalHold with heldCid = held
+  balance b w.alice "A-001" >>= assertEqD "all spendable" 100.0
+
+-- T9
+test_onboarding_requires_owner : Script ()
+test_onboarding_requires_owner = do
+  w <- world
+  let b = w.bank
+  mallory <- allocateParty "Mallory"
+  now <- getTime
+  submitMustFail (actAs [adminOf b, riskOf b, b.compliance]) do
+    createCmd AccountAgreement with
+      inst = b.inst; compliance = b.compliance; owner = mallory; accountId = "M-1"
+      kycRef = "k"; kycValidUntil = addRelTime now (days 1); termsHash = "t"
+      autoAccept = True; status = AS_Active; statusReason = ""
+  submitMustFail mallory do
+    exerciseCmd b.launch.onboardingCid OnboardingRole_OfferAccount with
+      owner = mallory; accountId = "M-1"; kycRef = "k"; kycValidUntil = addRelTime now (days 1)
+      termsHash = "t"; autoAccept = True
+  submitMustFail b.compliance do
+    exerciseCmd b.launch.onboardingCid OnboardingRole_OfferAccount with
+      owner = mallory; accountId = burnAccountId; kycRef = "k"; kycValidUntil = addRelTime now (days 1)
+      termsHash = "t"; autoAccept = True

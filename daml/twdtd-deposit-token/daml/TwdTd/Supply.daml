@@ -1,0 +1,128 @@
+module TwdTd.Supply where
+
+import DA.Assert (assertDeadlineExceeded)
+import DA.List (sort)
+
+import TwdTd.Types
+import TwdTd.Util
+
+-- | Invariant: sum of shard limits == allocatedLimit <= supplyCap. Shards carry the hot counters.
+template SupplyControl
+  with
+    inst                 : InstrumentInfo
+    supplyCap            : Decimal
+    collateralAccountRef : Text
+    shardCount           : Int
+    allocatedLimit       : Decimal
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure supplyCap > 0.0
+      && shardCount >= 0
+      && allocatedLimit >= 0.0
+      && allocatedLimit <= supplyCap
+      && collateralAccountRef /= ""
+
+    choice SupplyControl_AddShard : (ContractId SupplyControl, ContractId SupplyShard)
+      with
+        limit : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "shard limit must be positive" (limit > 0.0)
+        shardCid <- create SupplyShard with inst; shardId = shardCount; limit; issued = 0.0
+        controlCid <- create this with
+          shardCount = shardCount + 1
+          allocatedLimit = allocatedLimit + limit
+        pure (controlCid, shardCid)
+
+    choice SupplyControl_ResizeShard : (ContractId SupplyControl, ContractId SupplyShard)
+      with
+        shardCid : ContractId SupplyShard
+        newLimit : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        shard <- fetch shardCid
+        require "shard belongs to another instrument" (sameInstrument shard.inst inst)
+        require "shard limit must not be negative" (newLimit >= 0.0)
+        archive shardCid
+        let newAllocated = allocatedLimit + (newLimit - shard.limit)
+        require "allocated-limit delta must equal shard-limit delta"
+          (newAllocated - allocatedLimit == newLimit - shard.limit)
+        newShard <- create shard with limit = newLimit
+        controlCid <- create this with allocatedLimit = newAllocated
+        pure (controlCid, newShard)
+
+    choice SupplyControl_SetCap : ContractId SupplyControl
+      with
+        newCap : Decimal
+      controller inst.admin, inst.riskControl
+      do create this with supplyCap = newCap
+
+    nonconsuming choice SupplyControl_Attest : ContractId SupplyAttestation
+      with
+        shardCids         : [ContractId SupplyShard]
+        asOf              : Time
+        collateralBalance : Decimal
+        reportRef         : Text
+      controller inst.admin, inst.riskControl
+      do
+        shards <- forA shardCids fetch
+        require "a shard belongs to another instrument" (all (\s -> sameInstrument s.inst inst) shards)
+        require "shard set must be exactly 0..shardCount-1"
+          (sort (map (.shardId) shards) == [0 .. shardCount - 1])
+        assertDeadlineExceeded "asOf must not be in the future" asOf
+        let total = sumDecimal (map (.issued) shards)
+        require "total supply cannot be negative" (total >= 0.0)
+        create SupplyAttestation with
+          inst; asOf; reportRef; collateralBalance; supplyCap
+          totalSupply = total
+          fullyBacked = total <= collateralBalance
+
+-- | `issued` may go negative when redemptions retire on another shard than the mint; only the sum
+-- is supply.
+template SupplyShard
+  with
+    inst    : InstrumentInfo
+    shardId : Int
+    limit   : Decimal
+    issued  : Decimal
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+    ensure shardId >= 0 && limit >= 0.0
+
+    choice SupplyShard_Issue : ContractId SupplyShard
+      with
+        amount : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "issue amount must be positive" (amount > 0.0)
+        let newIssued = issued + amount
+        require ("shard " <> show shardId <> " limit exceeded: " <> show newIssued <> " > " <> show limit)
+          (newIssued <= limit)
+        create this with issued = newIssued
+
+    choice SupplyShard_Retire : ContractId SupplyShard
+      with
+        amount : Decimal
+      controller inst.admin, inst.riskControl
+      do
+        require "retire amount must be positive" (amount > 0.0)
+        create this with issued = issued - amount
+
+template SupplyAttestation
+  with
+    inst              : InstrumentInfo
+    asOf              : Time
+    totalSupply       : Decimal
+    supplyCap         : Decimal
+    collateralBalance : Decimal
+    fullyBacked       : Bool
+    reportRef         : Text
+  where
+    signatory inst.admin, inst.riskControl
+    observer  inst.supervisors
+
+    choice SupplyAttestation_Archive : ()
+      controller inst.admin, inst.riskControl
+      do pure ()
