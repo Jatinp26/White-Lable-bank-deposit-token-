@@ -1,4 +1,3 @@
--- | The deposit-token UTXO and the only functions that create or consume it.
 module DepositToken.Holding
   ( DepositHolding(..)
   , mkHolding
@@ -18,18 +17,8 @@ import Splice.Api.Token.HoldingV2 qualified as H
 import DepositToken.Types
 import DepositToken.Util
 
--- | A claim of `owner` on the issuing bank for `amount` of the instrument.
---
--- Signed by issuer, risk control and owner:
---   * the bank cannot erase or move a customer's claim without the customer
---     (only through the account agreement the customer signed);
---   * the customer cannot erase the bank's liability record;
---   * neither the issuer key nor a compromised participant user can create a
---     holding without risk control.
---
--- The template has no choices. Holdings move only through the registry
--- (`TokenRegistry` factories), the account agreement, pending instructions and
--- allocations, which keeps the attack surface to a handful of audited paths.
+-- | Signed by admin, risk and owner: no bank key alone can create or move it, and the owner
+-- cannot burn it.
 template DepositHolding
   with
     inst      : InstrumentInfo
@@ -76,15 +65,7 @@ isLockedBy holders h = case h.lock of
   Some l -> sameParties l.holders holders
   None -> False
 
--- | Archive the given unlocked holdings of `owner` in `accountId` and return
--- their total.
---
--- Inputs arrive as Token Standard `ContractId Holding`; fetching them as
--- `DepositHolding` rejects holdings of any other template, so a foreign
--- implementation of the Holding interface can never be spent here.
--- A duplicated id fails on its second fetch, so nothing is counted twice.
--- Locked holdings, including ones with an expired lock, are refused: they are
--- released by the instruction or allocation that locked them.
+-- | Archives every input, so a replayed or concurrent transfer with the same inputs conflicts.
 consumeUnlocked : InstrumentInfo -> Party -> Text -> [ContractId H.Holding] -> Update Decimal
 consumeUnlocked inst owner accountId cids = do
   require "at least one input holding is required" (not (null cids))
@@ -100,7 +81,6 @@ consumeUnlocked inst owner accountId cids = do
     pure h.amount
   pure (sumDecimal amounts)
 
--- | Archive a holding that must be locked by exactly `holders`; return it.
 consumeLocked : InstrumentInfo -> [Party] -> ContractId DepositHolding -> Update DepositHolding
 consumeLocked inst holders cid = do
   h <- fetch cid
@@ -109,7 +89,6 @@ consumeLocked inst holders cid = do
   archive cid
   pure h
 
--- | Return `total - spent` to the owner as one unlocked holding.
 mkChange : InstrumentInfo -> Party -> Text -> Decimal -> Decimal -> Update [ContractId H.Holding]
 mkChange inst owner accountId total spent = do
   require ("insufficient funds: inputs " <> show total <> " < required " <> show spent) (total >= spent)

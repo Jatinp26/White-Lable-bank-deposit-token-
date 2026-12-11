@@ -1,9 +1,3 @@
--- | Instrument launch as a propose-accept between the two governing keys.
---
--- The issuer proposes the instrument and its parameters; risk control accepts,
--- which creates, in one transaction, every governance contract the instrument
--- needs. With external parties this is two independent signatures (two HSMs /
--- two departments); no single key ever creates a value-bearing contract.
 module DepositToken.Bootstrap where
 
 import Splice.Api.Token.MetadataV1
@@ -23,6 +17,7 @@ data InstrumentLaunch = InstrumentLaunch with
     onboardingCid : ContractId OnboardingRole
   deriving (Eq, Show)
 
+-- | Admin proposes, riskControl accepts: the whole instrument is created in one transaction.
 template InstrumentProposal
   with
     inst                 : InstrumentInfo
@@ -33,8 +28,6 @@ template InstrumentProposal
     supplyCap            : Decimal
     collateralAccountRef : Text
     shardLimits          : [Decimal]
-      -- ^ Initial shards; their sum must not exceed `supplyCap`. More shards =
-      -- more mints in parallel.
   where
     signatory inst.admin
     observer  inst.riskControl

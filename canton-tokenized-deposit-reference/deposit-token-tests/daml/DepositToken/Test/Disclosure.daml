@@ -1,7 +1,3 @@
--- | Wallet flows with **explicit disclosure only**: no `readAs`, no party
--- hosted with the issuer. This is how an external-party wallet on another
--- participant uses the registry, and why the registry needs an off-ledger
--- API (see `DepositToken.Test.RegistryApi`).
 module DepositToken.Test.Disclosure where
 
 import Daml.Script
@@ -12,16 +8,14 @@ import Splice.Api.Token.TransferInstructionV2 qualified as TI
 import DepositToken.Test.Setup
 import DepositToken.Test.RegistryApi
 
--- | Alice pays Bob with nothing but her own key and the registry API answer.
--- Without the disclosures the very same command is rejected: the wallet
--- cannot see the factory or the context contracts.
+-- | Pays and accepts with each party's own key plus the registry API answer, no readAs.
+-- The same command without the disclosures is rejected.
 test_wallet_transfer_with_explicit_disclosure : Script ()
 test_wallet_transfer_with_explicit_disclosure = do
   w <- world
   let b = w.bank
   _ <- mint b w.alice "A-001" 0 1000.0 "disclosure-1"
 
-  -- 1. same command, no disclosures: fails (contracts not visible to Alice)
   inputs <- unlockedCids b w.alice "A-001"
   transfer <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 250.0 inputs
   api <- transferFactoryApi b w.alice "A-001" (Some (w.bob, "B-001"))
@@ -30,11 +24,9 @@ test_wallet_transfer_with_explicit_disclosure = do
       transfer; actors = [w.alice]
       extraArgs = ExtraArgs with context = api.context; meta = emptyMetadata
 
-  -- 2. with the registry API's disclosures: Bob has no auto-accept, so pending
   r <- walletTransfer b w.alice "A-001" (w.bob, "B-001") 250.0
   instr <- pendingCid r
 
-  -- 3. Bob's wallet accepts, again with disclosures only
   acc <- acceptContextApi b instr
   res <- submit (actAs w.bob <> discloseMany acc.disclosures) do
     exerciseCmd instr TI.TransferInstruction_Accept with

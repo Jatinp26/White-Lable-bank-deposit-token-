@@ -1,18 +1,3 @@
--- | The registry: one contract per instrument implementing the Token Standard
--- V2 factories (CIP-0056 / CIP-0112):
---
---   TransferFactory    one-step and two-step transfers, self-transfers
---                      (merge/split) and redemption (transfer to burn account)
---   AllocationFactory  lock funds for a settlement (DvP / PvP / netting)
---   SettlementFactory  settle a batch of allocations atomically
---
--- Wallets never see this contract as a stakeholder. They get it, plus the
--- choice context (`InstrumentState`, the account agreements, a supply shard),
--- as explicitly disclosed contracts from the bank's registry API, exactly as
--- for Canton Coin. Pitfall avoided: submitting with `readAs issuer` so that
--- holders can see the registry only works while every party is hosted on the
--- bank's own participant; explicit disclosure works across participants and
--- for external parties.
 module DepositToken.Registry where
 
 import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
@@ -36,11 +21,12 @@ import DepositToken.Account
 import DepositToken.TransferInstruction
 import DepositToken.Allocation
 
+-- | Implements the three Token Standard V2 factories. Wallets are not stakeholders: they get this
+-- contract and the choice context as explicit disclosures from the registry API.
 template TokenRegistry
   with
     inst : InstrumentInfo
     meta : Metadata
-      -- ^ e.g. name, currency, issuer LEI, terms URL.
   where
     signatory inst.admin, inst.riskControl
     observer  inst.supervisors
@@ -68,8 +54,6 @@ template TokenRegistry
       settlementFactory_publicFetchImpl _self _arg = pure (view (toInterface @AL.SettlementFactory this))
       settlementFactory_settleBatchExtraObservers _arg = observer this
 
--- Helpers -----------------------------------------------------------------
-
 instrumentIdOf : InstrumentInfo -> H.InstrumentId
 instrumentIdOf inst = H.InstrumentId with admin = inst.admin; id = inst.id
 
@@ -77,8 +61,6 @@ isBurnAccount : InstrumentInfo -> H.Account -> Bool
 isBurnAccount inst acct =
   isNone acct.owner && acct.provider == Some inst.admin && acct.id == burnAccountId
 
--- | Owner of a regular holder account. Accounts with a provider are not
--- offered by this registry (the bank itself is the account servicer).
 holderOf : Text -> H.Account -> Update Party
 holderOf what acct = do
   require (what <> ": accounts with a provider are not supported") (isNone acct.provider)
@@ -86,8 +68,8 @@ holderOf what acct = do
     Some p -> pure p
     None -> abort (what <> ": account must have an owner")
 
--- TransferFactory -----------------------------------------------------------
-
+-- | Outcome: burn account -> redemption request, same account -> merge/split,
+-- receiver auto-accepts -> direct credit, otherwise -> pending offer.
 transferImpl : TokenRegistry -> TI.TransferFactory_Transfer -> Update TI.TransferInstructionResult
 transferImpl reg arg = do
   let inst = reg.inst
@@ -104,17 +86,14 @@ transferImpl reg arg = do
   require "transfer.executeBefore is too far after requestedAt"
     (subTime tr.executeBefore tr.requestedAt <= st.limits.maxTransferTtl)
 
-  -- sender: active, KYC valid, not frozen
   senderAgCid <- getContextCid ctxSenderAccount ctx
   _ <- fetchActiveAgreement inst sender tr.sender.id senderAgCid
 
-  -- spend inputs (all archived, so duplicates of this transfer conflict)
   total <- consumeUnlocked inst sender tr.sender.id tr.inputHoldingCids
   senderChangeCids <- mkChange inst sender tr.sender.id total tr.amount
 
   if isBurnAccount inst tr.receiver
     then do
-      -- Redemption request: lock and wait for the bank (see TransferInstruction).
       locked <- mkHolding inst sender tr.sender.id tr.amount
         (Some (mkLock [inst.admin] (Some tr.executeBefore) lockContextRedemption))
       instrCid <- create DepositTransferInstruction with
@@ -134,7 +113,6 @@ transferImpl reg arg = do
       receiver <- holderOf "transfer.receiver" tr.receiver
       if receiver == sender && tr.receiver.id == tr.sender.id
         then do
-          -- Self-transfer: how Token Standard wallets merge and split.
           cid <- mkHolding inst sender tr.sender.id tr.amount None
           pure TI.TransferInstructionResult with
             output = TI.TransferInstructionResult_Completed with
@@ -146,7 +124,6 @@ transferImpl reg arg = do
           receiverAg <- fetchActiveAgreement inst receiver tr.receiver.id receiverAgCid
           if receiverAg.autoAccept
             then do
-              -- One step: the receiver's agreement is its pre-approval.
               cid <- exercise receiverAgCid AccountAgreement_Credit with amount = tr.amount
               pure TI.TransferInstructionResult with
                 output = TI.TransferInstructionResult_Completed with
@@ -169,8 +146,6 @@ transferImpl reg arg = do
                   transferInstructionCid = toInterfaceContractId instrCid
                 senderChangeCids
                 meta = emptyMetadata
-
--- AllocationFactory ---------------------------------------------------------
 
 allocateImpl : TokenRegistry -> AI.AllocationFactory_Allocate -> Update AI.AllocationInstructionResult
 allocateImpl reg arg = do
@@ -207,6 +182,7 @@ allocateImpl reg arg = do
   agCid <- getContextCid ctxSenderAccount ctx
   _ <- fetchActiveAgreement inst owner spec.authorizer.id agCid
 
+  -- Only the net outflow is locked; a pure receiver gets its inputs back untouched.
   let funding = max 0.0 (negate (allocationNet spec))
   (lockedHoldingCid, change) <-
     if funding > 0.0
@@ -217,7 +193,6 @@ allocateImpl reg arg = do
           (Some (mkLock [inst.admin] (Some deadline) (lockContextAllocation settlement.id)))
         pure (Some locked, change)
       else
-        -- Pure receiver: nothing to lock; inputs are returned untouched.
         pure (None, arg.inputHoldingCids)
 
   allocCid <- create DepositAllocation with
@@ -232,10 +207,7 @@ allocateImpl reg arg = do
     authorizerChangeCids = TextMap.fromList [(inst.id, change)]
     meta = emptyMetadata
 
--- SettlementFactory ---------------------------------------------------------
-
--- | One authorized (or required) side of a transfer leg, normalized so that
--- the batch check is a plain multiset comparison.
+-- | One side of one leg, so a batch can be compared with its allocations as a multiset.
 data LegSideKey = LegSideKey with
     legId      : Text
     side       : AL.TransferSide
@@ -273,9 +245,6 @@ settleBatchImpl reg arg = do
       (isSome l.sender.owner && isSome l.receiver.owner && l.sender /= l.receiver)
   require "allocations must be distinct" (allDistinct (map (.allocationCid) arg.allocations))
 
-  -- Only this registry's own allocations count as proof of authorization: a
-  -- foreign template implementing the Allocation interface could claim to
-  -- authorize a send without locking anything.
   allocs <- forA arg.allocations $ \fa -> do
     require "iterated settlement is not supported"
       (null fa.extraTransferLegSides && isNone fa.nextIterationFunding)
@@ -287,11 +256,9 @@ settleBatchImpl reg arg = do
         requireEq "allocation settlement" settlement a.settlement
         pure a
 
-  -- Exactness: every leg is authorized on both sides, exactly once, and the
-  -- allocations authorize nothing beyond these legs.
+  -- Every side of every leg authorized exactly once, and nothing created or destroyed.
   require "allocations must authorize exactly the transfer legs (both sides, once each)"
     (sort (concatMap authorizedSides allocs) == sort (concatMap requiredSides legs))
-  -- Conservation: the batch neither creates nor destroys value.
   require "batch must conserve value"
     (sumDecimal (map (\a -> allocationNet a.allocation) allocs) == 0.0)
 

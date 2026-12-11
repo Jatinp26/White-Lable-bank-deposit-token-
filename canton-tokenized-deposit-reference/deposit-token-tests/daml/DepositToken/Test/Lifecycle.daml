@@ -1,5 +1,3 @@
--- | Happy paths: four-eyes mint, one-step and two-step transfers, merge via
--- self-transfer, two-phase redemption, supply attestation, housekeeping.
 module DepositToken.Test.Lifecycle where
 
 import Daml.Script
@@ -25,15 +23,12 @@ test_mint_is_four_eyes_and_capped_per_shard = do
   r <- mint b w.alice "A-001" 0 120000.0 "intent-1"
   balance b w.alice "A-001" >>= assertEqD "alice after mint" 120000.0
   outstandingSupply b >>= assertEqD "supply after mint" 120000.0
-  -- the receipt is visible to the regulator and the owner
   receipts <- query @SettlementReceipt w.regulator
   assertMsg "regulator sees one mint receipt" (length receipts == 1)
   Some rc <- queryContractId w.alice r.receiptCid
   assertMsg "receipt kind" (rc.kind == RK_Mint && rc.coreBankingRef == "CBS-intent-1")
-  -- the holding is a Token Standard V2 holding
   Some v <- queryInterfaceContractId @H.Holding w.alice (toInterfaceContractId @H.Holding r.holdingCid)
   assertMsg "holding view" (v.amount == 120000.0 && v.account.owner == Some w.alice && v.instrumentId.id == "USD-TD")
-  -- shard 0 has 280000 headroom left; 300000 more must go to shard 1
   req <- requestMint b w.alice "A-001" 300000.0 "intent-2"
   sc0 <- getShardCid b 0
   st <- getStateCid b
@@ -61,12 +56,10 @@ test_two_step_transfer_accept_reject_withdraw = do
   w <- world
   let b = w.bank
   _ <- mint b w.alice "A-001" 0 1000.0 "m1"
-  -- Bob has autoAccept = False: the transfer waits, funds locked
   res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 400.0
   instr <- pendingCid res
   balance b w.alice "A-001" >>= assertEqD "alice unlocked" 600.0
   grossBalance b w.alice "A-001" >>= assertEqD "alice gross (400 locked)" 1000.0
-  -- only Bob can accept
   ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
   let extra = ExtraArgs with context = ctx; meta = emptyMetadata
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
@@ -77,7 +70,6 @@ test_two_step_transfer_accept_reject_withdraw = do
   balance b w.bob "B-001" >>= assertEqD "bob after accept" 400.0
   grossBalance b w.alice "A-001" >>= assertEqD "alice after accept" 600.0
 
-  -- reject returns the funds
   res2 <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 100.0
   instr2 <- pendingCid res2
   rejected <- submit (actAs w.bob <> readAs [adminOf b]) do
@@ -85,7 +77,6 @@ test_two_step_transfer_accept_reject_withdraw = do
   expectFailed rejected
   balance b w.alice "A-001" >>= assertEqD "alice after reject" 600.0
 
-  -- withdraw by the sender returns the funds
   res3 <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 50.0
   instr3 <- pendingCid res3
   withdrawn <- submit (actAs w.alice <> readAs [adminOf b]) do
@@ -111,21 +102,17 @@ test_redemption_two_phase = do
   w <- world
   let b = w.bank
   _ <- mint b w.alice "A-001" 0 1000.0 "m1"
-  -- Alice asks to cash out 250: a Token Standard transfer to the burn account
   res <- transferVia b w.alice "A-001" (burnAccount b) 250.0
   instrI <- pendingCid res
   let instr = fromInterfaceContractId @DepositTransferInstruction instrI
   outstandingSupply b >>= assertEqD "supply unchanged while pending" 1000.0
   st <- getStateCid b
   let earmarkArgs = ExtraArgs with context = contextWith [contextCid ctxInstrumentState st]; meta = emptyMetadata
-  -- the bank earmarks before paying out in core banking
   earmarked <- submit (adminOf b) do
     exerciseCmd instr DepositTransferInstruction_Earmark with coreRef = "CBS-PAYOUT-77"; extraArgs = earmarkArgs
-  -- from now on Alice can no longer pull the tokens back
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferInstruction earmarked) TI.TransferInstruction_Withdraw with
       actors = [w.alice]; extraArgs = earmarkArgs
-  -- completion needs the payout reference
   sc <- getShardCid b 0
   let acceptCtx = contextWith [contextCid ctxInstrumentState st, contextCid ctxSupplyShard sc]
   submitMustFail (adminOf b) do
@@ -151,7 +138,6 @@ test_redemption_rejected_returns_funds = do
   res <- transferVia b w.alice "A-001" (burnAccount b) 400.0
   instr <- pendingCid res
   st <- getStateCid b
-  -- core-banking payout failed: the bank rejects, the tokens come back
   rejected <- submit (adminOf b) do
     exerciseCmd instr TI.TransferInstruction_Reject with
       actors = [adminOf b]
@@ -169,7 +155,6 @@ test_supply_attestation_and_cap_management = do
   now <- getTime
   sc0 <- getShardCid b 0
   sc1 <- getShardCid b 1
-  -- attestation must present every shard exactly once
   submitMustFail (actAs [adminOf b, riskOf b]) do
     exerciseCmd b.launch.supplyCid SupplyControl_Attest with
       shardCids = [sc0]; asOf = now; collateralBalance = 12000.0; reportRef = "R1"
@@ -181,16 +166,13 @@ test_supply_attestation_and_cap_management = do
       shardCids = [sc0, sc1]; asOf = now; collateralBalance = 12000.0; reportRef = "R1"
   Some a <- queryContractId w.regulator att
   assertMsg "attested total" (a.totalSupply == 12000.0 && a.fullyBacked)
-  -- the cap can never drop below the shard limits already granted ...
   submitMustFail (actAs [adminOf b, riskOf b]) do
     exerciseCmd b.launch.supplyCid SupplyControl_SetCap with newCap = 500000.0
-  -- ... so shrink a shard first (below its issued amount is fine), then lower the cap
   (ctl, _) <- submit (actAs [adminOf b, riskOf b]) do
     exerciseCmd b.launch.supplyCid SupplyControl_ResizeShard with shardCid = sc0; newLimit = 1000.0
   ctl2 <- submit (actAs [adminOf b, riskOf b]) do exerciseCmd ctl SupplyControl_SetCap with newCap = 401000.0
   Some c <- queryContractId (adminOf b) ctl2
   assertMsg "allocated limit tracks shards" (c.allocatedLimit == 401000.0 && c.supplyCap == 401000.0)
-  -- shard 0 (issued 5000 > limit 1000) refuses new issuance but redemption still works
   req <- requestMint b w.alice "A-001" 1.0 "m3"
   sc0' <- getShardCid b 0
   st <- getStateCid b
@@ -217,11 +199,9 @@ test_housekeeping_expiry = do
   r <- mint b w.alice "A-001" 0 1000.0 "m1"
   res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 10.0
   instr <- pendingCid res
-  -- nobody may expire a pending transfer before executeBefore
   submitMustFail (adminOf b) do
     exerciseCmd (fromInterfaceContractId @DepositTransferInstruction instr) DepositTransferInstruction_Expire
   passTime (hours 2)
-  -- Bob can no longer accept; the admin returns the funds
   ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
   submitMustFail (actAs w.bob <> readAs [adminOf b, w.alice]) do
     exerciseCmd instr TI.TransferInstruction_Accept with
@@ -230,7 +210,6 @@ test_housekeeping_expiry = do
     exerciseCmd (fromInterfaceContractId @DepositTransferInstruction instr) DepositTransferInstruction_Expire
   expectFailed expired
   balance b w.alice "A-001" >>= assertEqD "alice refunded" 1000.0
-  -- receipts leave the ACS after the retention period
   submitMustFail (adminOf b) do exerciseCmd r.receiptCid SettlementReceipt_Expire
   passTime (days 401)
   submit (adminOf b) do exerciseCmd r.receiptCid SettlementReceipt_Expire

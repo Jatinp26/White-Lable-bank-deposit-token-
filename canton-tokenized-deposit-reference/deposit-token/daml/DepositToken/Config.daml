@@ -1,8 +1,3 @@
--- | Operational state of an instrument: the kill switch and the time limits.
---
--- Kept apart from the `TokenRegistry` factory so that pausing does not change
--- the factory contract id that wallets cache, and so that no movement ever
--- *consumes* this contract (movements only fetch it, which never conflicts).
 module DepositToken.Config where
 
 import DA.Time (RelTime, days, hours)
@@ -12,15 +7,10 @@ import Splice.Api.Token.MetadataV1
 import DepositToken.Types
 import DepositToken.Util
 
--- | Time limits enforced by the registry.
 data Limits = Limits with
     maxTransferTtl    : RelTime
-      -- ^ Longest allowed `executeBefore - requestedAt` of a transfer.
     maxAllocationTtl  : RelTime
-      -- ^ Longest allowed `settlementDeadline - requestedAt` of an allocation.
     receiptRetention  : RelTime
-      -- ^ How long a settlement receipt stays active after its deadline
-      -- before the admin may archive it (ACS housekeeping).
   deriving (Eq, Show)
 
 defaultLimits : Limits
@@ -29,13 +19,11 @@ defaultLimits = Limits with
   maxAllocationTtl = days 30
   receiptRetention = days 400
 
--- | Exactly one active per instrument. Every value-moving path fetches it
--- through the choice context and refuses to run while `paused`.
+-- | Kill switch and limits. Movements only fetch it, so it is never a contention point.
 template InstrumentState
   with
     inst        : InstrumentInfo
     pauser      : Party
-      -- ^ Duty officer / security operations. Can pause instantly, alone.
     paused      : Bool
     pauseReason : Text
     limits      : Limits
@@ -48,7 +36,6 @@ template InstrumentState
       && limits.receiptRetention >= hours 0
       && (paused || pauseReason == "")
 
-    -- | Kill switch. One key, no co-signer: speed matters more than consent.
     choice InstrumentState_Pause : ContractId InstrumentState
       with
         reason : Text
@@ -58,7 +45,7 @@ template InstrumentState
         require "pause reason must be given" (reason /= "")
         create this with paused = True; pauseReason = reason
 
-    -- | Resuming needs both governing keys.
+    -- Pausing takes one key, resuming takes two.
     choice InstrumentState_Unpause : ContractId InstrumentState
       controller inst.admin, inst.riskControl
       do
@@ -77,9 +64,6 @@ template InstrumentState
       controller inst.admin, inst.riskControl
       do create this with pauser = newPauser
 
--- | Fetch the instrument state named in the choice context and check that it
--- belongs to `inst`. Used by paths that must work even while paused
--- (returning funds, completing an earmarked redemption).
 fetchInstrumentState : InstrumentInfo -> ChoiceContext -> Update InstrumentState
 fetchInstrumentState inst ctx = do
   cid <- getContextCid ctxInstrumentState ctx
@@ -87,14 +71,12 @@ fetchInstrumentState inst ctx = do
   require "instrument state belongs to another instrument" (sameInstrument st.inst inst)
   pure st
 
--- | As `fetchInstrumentState`, and fail closed while the instrument is paused.
 fetchLiveState : InstrumentInfo -> ChoiceContext -> Update InstrumentState
 fetchLiveState inst ctx = do
   st <- fetchInstrumentState inst ctx
   require ("instrument is paused: " <> st.pauseReason) (not st.paused)
   pure st
 
--- | As `fetchLiveState`, for choices that take the state contract id directly.
 fetchLiveStateCid : InstrumentInfo -> ContractId InstrumentState -> Update InstrumentState
 fetchLiveStateCid inst cid = do
   st <- fetch cid

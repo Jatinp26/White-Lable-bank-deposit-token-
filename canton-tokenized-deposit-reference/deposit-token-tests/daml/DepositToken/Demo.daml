@@ -1,10 +1,3 @@
--- | End-to-end demo for a **live ledger** (local sandbox or a dev network).
---
---   make sandbox      # terminal 1: Canton sandbox on localhost:6865
---   make demo         # terminal 2: uploads the DARs and runs this script
---
--- Unlike the tests it never moves time, so it runs against wall-clock time.
--- Party hints are fixed, so run it once per fresh sandbox.
 module DepositToken.Demo where
 
 import Daml.Script
@@ -15,6 +8,8 @@ import Splice.Api.Token.TransferInstructionV2 qualified as TI
 import DepositToken.Test.Setup
 import DepositToken.Test.RegistryApi
 
+-- | Live-ledger demo (make sandbox, then make demo). Never moves time; party hints are fixed,
+-- so run it once per fresh sandbox.
 demo : Script ()
 demo = do
   debug "1/5 launch instrument (issuer proposes, risk control accepts)"

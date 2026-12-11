@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Smart-contract-upgrade (SCU) check of the freshly built registry DAR
-# against a previously released one:
-#   scripts/upgrade-check.sh path/to/deposit-token-1.0.0.dar
-# Run it before uploading a new version: the participant rejects a DAR that
-# is not a valid upgrade of the package name's earlier versions.
+# Usage: scripts/upgrade-check.sh <previous-release.dar>
+# SCU check of the freshly built registry DAR; participants reject DARs that are not valid upgrades.
 source "$(dirname "$0")/common.sh"
 require_dpm
 OLD="${1:-}"; [ -f "$OLD" ] || die "usage: $0 <previous-release.dar>"

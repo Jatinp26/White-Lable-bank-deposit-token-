@@ -1,21 +1,7 @@
 #!/usr/bin/env bash
-# Make this reference your own project in one step.
-#
-#   scripts/rename.sh --org acme --key-prefix registry.acme.com/
-#
-#   --org         prefix for the Daml package names:
-#                   deposit-token        -> acme-deposit-token
-#                   dvp-settlement       -> acme-dvp-settlement
-#                   deposit-token-tests  -> acme-deposit-token-tests
-#                 Package names must be unique on a Canton network: smart
-#                 contract upgrades (SCU) treat equal names as versions of
-#                 one package.
-#   --key-prefix  namespace of every choice-context / metadata key the
-#                 registry uses (DepositToken.Types.keyPrefix). Use a DNS name
-#                 you control, ending in "/".
-#
-# Directory and module names are left alone so the docs keep matching.
-# Run it once, on a clean checkout, then `make build test`.
+# Usage: scripts/rename.sh --org acme --key-prefix registry.acme.com/
+#   --org         prefixes the package names (must be unique on a network: SCU keys on package name)
+#   --key-prefix  sets DepositToken.Types.keyPrefix, the namespace of context and metadata keys
 source "$(dirname "$0")/common.sh"
 
 ORG="" PREFIX=""
@@ -23,7 +9,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --org) ORG="$2"; shift 2 ;;
     --key-prefix) PREFIX="$2"; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,4p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done

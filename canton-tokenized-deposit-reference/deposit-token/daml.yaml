@@ -1,5 +1,3 @@
-# Deposit-token registry: the production DAR uploaded to the issuer's (and
-# risk control's) participants. No daml-script dependency on purpose.
 sdk-version: 3.5.2
 name: deposit-token
 version: 1.0.0
@@ -8,15 +6,11 @@ dependencies:
   - daml-prim
   - daml-stdlib
 data-dependencies:
-  # Canton Network Token Standard V2 (CIP-0056 / CIP-0112) interface packages.
-  # For a network deployment use the DARs shipped with the Splice release the
-  # network runs (same names and versions), not locally rebuilt ones: wallets
-  # and other apps resolve the interfaces by package id.
+  # In production, point these at the Splice release DARs your network runs (package ids must match).
   - ../vendor/splice-token-standard/splice-api-token-metadata-v1/.daml/dist/splice-api-token-metadata-v1-1.0.0.dar
   - ../vendor/splice-token-standard/splice-api-token-holding-v2/.daml/dist/splice-api-token-holding-v2-1.0.0.dar
   - ../vendor/splice-token-standard/splice-api-token-transfer-instruction-v2/.daml/dist/splice-api-token-transfer-instruction-v2-1.0.0.dar
   - ../vendor/splice-token-standard/splice-api-token-allocation-v2/.daml/dist/splice-api-token-allocation-v2-1.0.0.dar
   - ../vendor/splice-token-standard/splice-api-token-allocation-instruction-v2/.daml/dist/splice-api-token-allocation-instruction-v2-1.0.0.dar
 build-options:
-  # LF 2.1 = the target of the Token Standard API packages; runs on PV 34+.
   - --target=2.1

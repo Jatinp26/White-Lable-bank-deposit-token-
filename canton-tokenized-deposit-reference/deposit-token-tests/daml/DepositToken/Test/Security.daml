@@ -1,5 +1,3 @@
--- | Authorization boundaries and fail-closed behaviour. Every test here maps
--- to a common tokenized-deposit pitfall (see docs/SECURITY-MODEL.md).
 module DepositToken.Test.Security where
 
 import Daml.Script
@@ -21,8 +19,7 @@ import DepositToken.Receipt
 
 import DepositToken.Test.Setup
 
--- | T1: neither governing key can create value alone, even holding the
--- issuer's and the owner's rights together (a compromised relayer).
+-- T1 (threat ids: docs/SECURITY-MODEL.md)
 test_no_single_key_creates_value : Script ()
 test_no_single_key_creates_value = do
   w <- world
@@ -39,24 +36,20 @@ test_no_single_key_creates_value = do
       inst = b.inst; kind = RK_Redemption; instructionId = "fake"; owner = w.alice; accountId = "A-001"
       amount = 1.0; coreBankingRef = "fake"; retainUntil = addRelTime (time (date 2030 Jan 1) 0 0 0) (days 1)
   ag <- agreementOf b w.alice "A-001"
-  -- crediting an account needs risk control too
   submitMustFail (actAs (adminOf b)) do
     exerciseCmd ag AccountAgreement_Credit with amount = 1.0
-  -- the maker cannot approve its own mint request
   req <- requestMint b w.alice "A-001" 100.0 "self-approve"
   st <- getStateCid b
   sc <- getShardCid b 0
   submitMustFail (adminOf b) do
     exerciseCmd req MintRequest_Approve with stateCid = st; shardCid = sc; agreementCid = ag
-  -- risk control alone cannot invent a mint request
   submitMustFail (riskOf b) do
     createCmd MintRequest with
       inst = b.inst; owner = w.alice; accountId = "A-001"; amount = 1.0
       instructionId = "x"; coreBankingRef = "x"; expiresAt = time (date 2030 Jan 1) 0 0 0
   outstandingSupply b >>= assertEqD "nothing was issued" 0.0
 
--- | T2: the owner cannot burn alone; a redemption is a request the bank must
--- earmark and complete.
+-- T2
 test_owner_cannot_burn_alone : Script ()
 test_owner_cannot_burn_alone = do
   w <- world
@@ -66,7 +59,6 @@ test_owner_cannot_burn_alone = do
   instr <- pendingCid res
   st <- getStateCid b
   sc <- getShardCid b 0
-  -- Alice cannot complete her own redemption, earmarked or not
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd instr TI.TransferInstruction_Accept with
       actors = [w.alice]
@@ -75,7 +67,7 @@ test_owner_cannot_burn_alone = do
         meta = emptyMetadata
   outstandingSupply b >>= assertEqD "supply intact" 500.0
 
--- | T3: KYC is enforced on both sides; freezes take effect immediately.
+-- T3
 test_freeze_and_kyc_fail_closed : Script ()
 test_freeze_and_kyc_fail_closed = do
   w <- world
@@ -83,18 +75,15 @@ test_freeze_and_kyc_fail_closed = do
   carol <- allocateParty "Carol"
   _ <- openAccount b carol "C-001" True
   _ <- mint b w.alice "A-001" 0 1000.0 "m1"
-  -- freeze the receiver: Alice cannot pay Carol
   carolAg <- agreementOf b carol "C-001"
   _ <- submit b.compliance do
     exerciseCmd carolAg AccountAgreement_SetStatus with newStatus = AS_Frozen; reason = "AML-2026-0042"
-  -- transferVia picks up the current (frozen) agreement and must fail
   inputs <- unlockedCids b w.alice "A-001"
   t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount carol "C-001") 100.0 inputs
   ctx <- transferContext b w.alice "A-001" (Some (carol, "C-001"))
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
       transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
-  -- a stale context naming Carol's archived (pre-freeze, active) agreement also fails
   aliceAg0 <- agreementOf b w.alice "A-001"
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
@@ -105,7 +94,6 @@ test_freeze_and_kyc_fail_closed = do
           , contextCid ctxSenderAccount aliceAg0
           , contextCid ctxReceiverAccount carolAg ]
         meta = emptyMetadata
-  -- freeze the sender: Alice cannot pay anyone, not even into a pending instruction
   aliceAg <- agreementOf b w.alice "A-001"
   _ <- submit b.compliance do
     exerciseCmd aliceAg AccountAgreement_SetStatus with newStatus = AS_Suspended; reason = "KYC-REVIEW-9"
@@ -115,25 +103,22 @@ test_freeze_and_kyc_fail_closed = do
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
       transfer = t2; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx2; meta = emptyMetadata
-  -- ... and cannot be minted to
   req <- requestMint b w.alice "A-001" 10.0 "m2"
   st <- getStateCid b
   sc <- getShardCid b 0
   suspendedAg <- agreementOf b w.alice "A-001"
   submitMustFail (riskOf b) do
     exerciseCmd req MintRequest_Approve with stateCid = st; shardCid = sc; agreementCid = suspendedAg
-  -- the owner cannot lift a freeze
   aliceAg2 <- agreementOf b w.alice "A-001"
   submitMustFail w.alice do
     exerciseCmd aliceAg2 AccountAgreement_SetStatus with newStatus = AS_Active; reason = "please"
-  -- compliance reinstates, movement works again
   _ <- submit b.compliance do
     exerciseCmd aliceAg2 AccountAgreement_SetStatus with newStatus = AS_Active; reason = "KYC-REVIEW-9 cleared"
   res <- transferVia b w.alice "A-001" (holderAccount w.bob "B-001") 100.0
   _ <- pendingCid res
   pure ()
 
--- | T4: KYC has an expiry the ledger enforces, not a batch job.
+-- T4
 test_kyc_expiry_blocks_movement : Script ()
 test_kyc_expiry_blocks_movement = do
   w <- world
@@ -146,7 +131,6 @@ test_kyc_expiry_blocks_movement = do
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
       transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
-  -- renewal restores it
   now <- getTime
   ag <- agreementOf b w.alice "A-001"
   _ <- submit b.compliance do
@@ -158,7 +142,7 @@ test_kyc_expiry_blocks_movement = do
   _ <- pendingCid res
   pure ()
 
--- | T5: kill switch. One key pauses; resuming needs both governing keys.
+-- T5
 test_pause_blocks_issuance_and_movement : Script ()
 test_pause_blocks_issuance_and_movement = do
   w <- world
@@ -167,20 +151,17 @@ test_pause_blocks_issuance_and_movement = do
   st <- getStateCid b
   submitMustFail (adminOf b) do exerciseCmd st InstrumentState_Pause with reason = "x"
   paused <- submit b.pauser do exerciseCmd st InstrumentState_Pause with reason = "SOC incident 17"
-  -- transferContext now names the paused state: movement is refused
   inputs <- unlockedCids b w.alice "A-001"
   t <- mkTransfer b (holderAccount w.alice "A-001") (holderAccount w.bob "B-001") 1.0 inputs
   ctx <- transferContext b w.alice "A-001" (Some (w.bob, "B-001"))
   submitMustFail (actAs w.alice <> readAs [adminOf b]) do
     exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
       transfer = t; actors = [w.alice]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
-  -- and so is issuance
   req <- requestMint b w.alice "A-001" 1.0 "m2"
   sc <- getShardCid b 0
   ag <- agreementOf b w.alice "A-001"
   submitMustFail (riskOf b) do
     exerciseCmd req MintRequest_Approve with stateCid = paused; shardCid = sc; agreementCid = ag
-  -- one key cannot resume
   submitMustFail b.pauser do exerciseCmd paused InstrumentState_Unpause
   submitMustFail (adminOf b) do exerciseCmd paused InstrumentState_Unpause
   _ <- submit (actAs [adminOf b, riskOf b]) do exerciseCmd paused InstrumentState_Unpause
@@ -188,7 +169,7 @@ test_pause_blocks_issuance_and_movement = do
   _ <- pendingCid res
   pure ()
 
--- | T8: spending. Only own, unlocked, distinct holdings of this instrument.
+-- T8
 test_spending_rules : Script ()
 test_spending_rules = do
   w <- world
@@ -201,29 +182,22 @@ test_spending_rules = do
         submitMustFail (actAs sender <> readAs [adminOf b, w.alice]) do
           exerciseCmd (toInterfaceContractId @TI.TransferFactory b.launch.registryCid) TI.TransferFactory_Transfer with
             transfer = t; actors = [sender]; extraArgs = ExtraArgs with context = ctx; meta = emptyMetadata
-  -- duplicated input cannot double the balance
   go w.alice [hcid, hcid] 150.0
-  -- more than the inputs
   go w.alice [hcid] 101.0
-  -- more precision than the instrument's 2 decimals
   go w.alice [hcid] 0.005
-  -- somebody else instructing Alice's transfer
   go w.bob [hcid] 10.0
-  -- the bank cannot move customer funds through the factory either
   go (adminOf b) [hcid] 10.0
-  -- a legally held holding cannot be spent
   ag <- agreementOf b w.alice "A-001"
   held <- submit (actAs b.compliance <> readAs [adminOf b]) do
     exerciseCmd ag AccountAgreement_PlaceLegalHold with holdingCids = [hcid]; amount = 60.0; holdRef = "COURT-2026-001"
   go w.alice [toInterfaceContractId held] 10.0
   balance b w.alice "A-001" >>= assertEqD "40 remain spendable" 40.0
   grossBalance b w.alice "A-001" >>= assertEqD "60 held" 100.0
-  -- released, it can be used again
   _ <- submit (actAs b.compliance <> readAs [adminOf b]) do
     exerciseCmd ag AccountAgreement_ReleaseLegalHold with heldCid = held
   balance b w.alice "A-001" >>= assertEqD "all spendable" 100.0
 
--- | T9: account opening is propose-accept; KYC officer cannot sign for the owner.
+-- T9
 test_onboarding_requires_owner : Script ()
 test_onboarding_requires_owner = do
   w <- world
@@ -235,12 +209,10 @@ test_onboarding_requires_owner = do
       inst = b.inst; compliance = b.compliance; owner = mallory; accountId = "M-1"
       kycRef = "k"; kycValidUntil = addRelTime now (days 1); termsHash = "t"
       autoAccept = True; status = AS_Active; statusReason = ""
-  -- an owner cannot onboard itself
   submitMustFail mallory do
     exerciseCmd b.launch.onboardingCid OnboardingRole_OfferAccount with
       owner = mallory; accountId = "M-1"; kycRef = "k"; kycValidUntil = addRelTime now (days 1)
       termsHash = "t"; autoAccept = True
-  -- the burn account id is reserved
   submitMustFail b.compliance do
     exerciseCmd b.launch.onboardingCid OnboardingRole_OfferAccount with
       owner = mallory; accountId = burnAccountId; kycRef = "k"; kycValidUntil = addRelTime now (days 1)

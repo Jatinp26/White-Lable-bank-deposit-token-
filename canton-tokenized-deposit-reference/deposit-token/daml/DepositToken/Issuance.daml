@@ -1,19 +1,3 @@
--- | On-ledger four-eyes issuance.
---
--- Pitfall avoided: a credit/mint choice controlled by the issuer alone means
--- whoever holds the issuer's actAs right (often an automation "relayer") can
--- mint up to the cap with no second approval, and four-eyes lives only in
--- off-ledger code. Here:
---
---   maker   (issuer key, after core banking moved the customer's deposit into
---            the segregated collateral account)  creates  MintRequest
---   checker (risk-control key, independent)     approves MintRequest
---            -> SupplyShard_Issue (cap)  -> AccountAgreement_Credit (KYC)
---            -> SettlementReceipt
---
--- Every step needs both keys; neither the issuer nor risk control can create
--- value alone, and the approval is bound to the exact amount, account and
--- core-banking reference the maker proposed.
 module DepositToken.Issuance where
 
 import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
@@ -33,6 +17,9 @@ data MintResult = MintResult with
     receiptCid : ContractId SettlementReceipt
   deriving (Eq, Show)
 
+-- | Maker-checker: admin proposes (signs nothing of value), riskControl approves.
+-- Idempotency on instructionId / coreBankingRef is enforced by the maker service (no contract
+-- keys).
 template MintRequest
   with
     inst           : InstrumentInfo
@@ -40,9 +27,7 @@ template MintRequest
     accountId      : Text
     amount         : Decimal
     instructionId  : Text
-      -- ^ Orchestrator intent id: idempotency key (also the commandId).
     coreBankingRef : Text
-      -- ^ Core-banking posting that moved the fiat into the collateral account.
     expiresAt      : Time
   where
     signatory inst.admin

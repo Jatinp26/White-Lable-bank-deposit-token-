@@ -1,11 +1,3 @@
--- | Allocations (Token Standard V2 `Allocation`): an account holder's
--- authorization to send and/or receive deposit tokens as part of a settlement that
--- executors run atomically across registries (DvP, PvP, interbank netting).
---
--- Funding model: only the net outflow is locked (V2 "net allocation").
--- Iterated settlement (`nextIterationFunding`) is not offered in this version
--- and is refused at allocation time, so every allocation settles at most once
--- with exactly the leg sides it was created with.
 module DepositToken.Allocation where
 
 import DA.Action (when)
@@ -24,6 +16,8 @@ import DepositToken.Util
 import DepositToken.Holding
 import DepositToken.Account
 
+-- | Iterated settlement is not offered: each allocation settles at most once, with the sides it
+-- was created with.
 template DepositAllocation
   with
     inst             : InstrumentInfo
@@ -32,7 +26,6 @@ template DepositAllocation
     allocation       : AL.AllocationSpecification
     lockedHoldingCid : Optional (ContractId DepositHolding)
     lockedAmount     : Decimal
-      -- ^ Net outflow locked at allocation time (0 for pure receivers).
     createdAt        : Time
   where
     signatory inst.admin, inst.riskControl, owner
@@ -70,7 +63,6 @@ template DepositAllocation
       allocation_cancelExtraObservers _arg = observer this
       allocation_withdrawExtraObservers _arg = observer this
 
--- | Net incoming amount authorized by the allocation: receipts minus sends.
 allocationNet : AL.AllocationSpecification -> Decimal
 allocationNet spec = sumDecimal
   [ case s.side of
@@ -79,27 +71,18 @@ allocationNet spec = sumDecimal
   | s <- spec.transferLegSides ]
 
 deadlineOf : DepositAllocation -> Time
-deadlineOf a = fromSome a.allocation.settlementDeadline  -- `ensure` guarantees Some
+deadlineOf a = fromSome a.allocation.settlementDeadline
 
 archiveAllocation : ContractId AL.Allocation -> Update ()
 archiveAllocation self = archive (fromInterfaceContractId @DepositAllocation self)
 
--- | Settle with exactly the authorized leg sides. Normally exercised by
--- `SettlementFactory_SettleBatch`, which first proves that the batch matches
--- every send with a receive and conserves value.
---
--- Deliberate tightening of the standard's default: the actors must be the
--- admin, risk control AND the executors. Settling an allocation alone could
--- credit a receiver without the matching debit, so it must never be possible
--- with the issuer key alone; inside SettleBatch, risk control's authority is
--- present because it co-signs the registry.
+-- | Admin + risk must be actors, so it can only settle through this registry's SettleBatch checks.
 settleAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Settle -> Update AL.AllocationResult
 settleAllocation a self arg = do
   requireActors "Allocation_Settle" (a.inst.admin :: a.inst.riskControl :: a.settlement.executors) arg.actors
   require "iterated settlement is not supported"
     (null arg.extraTransferLegSides && isNone arg.nextIterationFunding)
   assertWithinDeadline "allocation.settlementDeadline" (deadlineOf a)
-  -- fail closed: the authorizer must still be active and KYC-valid now
   agCid <- getContextCid (ctxAccountOf a.owner a.allocation.authorizer.id) arg.extraArgs.context
   _ <- fetchActiveAgreement a.inst a.owner a.allocation.authorizer.id agCid
   archiveAllocation self
@@ -117,8 +100,6 @@ settleAllocation a self arg = do
     authorizerHoldingCids = TextMap.fromList [(a.inst.id, credited)]
     meta = emptyMetadata
 
--- | Executors call off the settlement; or the admin cleans up after the
--- deadline (DoS protection: locks never outlive the deadline for long).
 cancelAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Cancel -> Update AL.AllocationResult
 cancelAllocation a self arg = do
   if sameParties a.settlement.executors arg.actors
@@ -133,8 +114,6 @@ cancelAllocation a self arg = do
     authorizerHoldingCids = TextMap.fromList [(a.inst.id, returned)]
     meta = emptyMetadata
 
--- | The authorizer takes back an allocation. Committed allocations only
--- after the deadline, so executors can rely on them until then.
 withdrawAllocation : DepositAllocation -> ContractId AL.Allocation -> AL.Allocation_Withdraw -> Update AL.AllocationResult
 withdrawAllocation a self arg = do
   requireActors "Allocation_Withdraw" [a.owner] arg.actors
@@ -147,7 +126,6 @@ withdrawAllocation a self arg = do
     authorizerHoldingCids = TextMap.fromList [(a.inst.id, returned)]
     meta = emptyMetadata
 
--- | Unlock the funds, whatever the account status.
 release : DepositAllocation -> Update [ContractId H.Holding]
 release a = case a.lockedHoldingCid of
   None -> pure []

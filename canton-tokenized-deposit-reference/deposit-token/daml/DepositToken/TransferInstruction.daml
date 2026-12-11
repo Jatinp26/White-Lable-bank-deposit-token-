@@ -1,26 +1,3 @@
--- | Pending transfers (Token Standard V2 `TransferInstruction`).
---
--- Two kinds:
---
---   IK_TransferToHolder  the receiver has not opted into auto-accept, so the
---                        funds wait, locked, for the receiver to accept or
---                        reject (or the sender to withdraw).
---
---   IK_Redemption        a transfer to the burn account: a cash-out request.
---                        Pitfall avoided: a burn/debit choice the owner can
---                        exercise alone breaks the "supply = deposit
---                        liability" invariant (tokens vanish, the bank still
---                        owes the deposit). Redemption is instead:
---
---     sender  --Transfer to burn account-->  Pending   (funds locked)
---     bank    --Earmark(coreRef)--------->  Earmarked  (sender can no longer
---                                                       withdraw; bank pays out)
---     bank    --Accept(coreRef)---------->  burned, supply retired, receipt
---     bank    --Reject------------------->  funds returned (payout failed)
---
--- The two-phase earmark is what makes the cross-system step safe: once the
--- bank starts the fiat payout, the tokens can only be burned or returned by
--- the bank, never pulled back by the sender.
 module DepositToken.TransferInstruction where
 
 import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
@@ -39,22 +16,21 @@ import DepositToken.Account
 import DepositToken.Supply
 import DepositToken.Receipt
 
+-- | Pending transfer: an offer to a holder (IK_TransferToHolder) or a redemption request
+-- (IK_Redemption).
+-- Redemption: Pending -> Earmark (bank starts payout) -> Accept (burn) or Reject (refund).
 template DepositTransferInstruction
   with
     inst              : InstrumentInfo
     kind              : InstructionKind
     status            : InstructionStatus
     transfer          : TI.Transfer
-      -- ^ The transfer as instructed (its `inputHoldingCids` are archived).
     sender            : Party
     senderAccountId   : Text
     receiver          : Optional Party
-      -- ^ None for redemptions.
     receiverAccountId : Text
     lockedHoldingCid  : ContractId DepositHolding
-      -- ^ The funds, locked by the admin until the instruction resolves.
     coreBankingRef    : Text
-      -- ^ Set when a redemption is earmarked; "" otherwise.
     originalCid       : Optional (ContractId TI.TransferInstruction)
   where
     signatory inst.admin, inst.riskControl, sender
@@ -80,9 +56,7 @@ template DepositTransferInstruction
       transferInstruction_rejectExtraObservers _arg = observer this
       transferInstruction_withdrawExtraObservers _arg = observer this
 
-    -- | Registry-specific action `actionEarmark` (advertised in
-    -- `availableActions` as `TIA_Custom`). The bank has started the fiat
-    -- payout; from now on only the bank can resolve the redemption.
+    -- After this the sender cannot withdraw, so the bank can safely pay out off-ledger.
     choice DepositTransferInstruction_Earmark : ContractId DepositTransferInstruction
       with
         coreRef   : Text
@@ -99,9 +73,7 @@ template DepositTransferInstruction
           coreBankingRef = coreRef
           originalCid = Some (fromOptional (toInterfaceContractId self) originalCid)
 
-    -- | Housekeeping: return the funds of a pending instruction nobody acted
-    -- on before `executeBefore`. Earmarked redemptions never expire: the bank
-    -- must accept or reject them.
+    -- Earmarked redemptions never expire: the bank must accept or reject them.
     choice DepositTransferInstruction_Expire : TI.TransferInstructionResult
       controller inst.admin
       do
@@ -141,7 +113,6 @@ acceptInstruction t self arg = do
       requireActors "TransferInstruction_Accept" [r] arg.actors
       assertWithinDeadline "transfer.executeBefore" t.transfer.executeBefore
       _ <- fetchLiveState t.inst ctx
-      -- fail closed if either side was frozen after the instruction was made
       senderAgCid <- getContextCid ctxSenderAccount ctx
       _ <- fetchActiveAgreement t.inst t.sender t.senderAccountId senderAgCid
       receiverAgCid <- getContextCid ctxReceiverAccount ctx
@@ -159,8 +130,7 @@ acceptInstruction t self arg = do
       requireActors "TransferInstruction_Accept (redemption)" [t.inst.admin] arg.actors
       require "redemption must be earmarked before it is completed" (t.status == IS_Earmarked)
       payoutRef <- requireMeta metaCoreBankingRef arg.extraArgs.meta
-      -- Not paused-checked on purpose: the fiat leg is already paid, so the
-      -- burn must be able to complete even during a kill-switch pause.
+      -- Not fetchLiveState: a redemption already paid out must complete even while paused.
       st <- fetchInstrumentState t.inst ctx
       shardCid <- getContextCid ctxSupplyShard ctx
       shard <- fetch (shardCid : ContractId SupplyShard)
@@ -198,9 +168,6 @@ withdrawInstruction t self arg = do
   archiveSelf self
   returnFunds t "withdrawn"
 
--- | Release the locked funds back to the sender, whatever the account status
--- (returning money must never be blocked by a freeze or a pause).
--- The caller archives the instruction.
 returnFunds : DepositTransferInstruction -> Text -> Update TI.TransferInstructionResult
 returnFunds t reason = do
   locked <- consumeLocked t.inst [t.inst.admin] t.lockedHoldingCid
